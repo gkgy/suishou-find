@@ -33,7 +33,8 @@ Download the [v0.5.7 release for Apple Silicon](https://github.com/gkgy/suishou-
 - Index selected folders or local disks, including locally attached external drives. Watch indexed locations and update changes in the background.
 - Show or hide the running app with **⌥ Space** by default. Customize it in **Keyboard Shortcut**. Choose at least one of Command, Option, or Control; function keys may require Fn. The shortcut does not launch an app that is not running.
 - Click to select, double-click or press Enter to open, use arrow keys to navigate, or right-click to reveal in Finder/copy the full path.
-- Everything runs locally, without an account, cloud service, or AI model.
+- With Asset Hub running at `127.0.0.1:8020`, use **File Contents** to search excerpts or **Ask AI** and press Enter to get an answer and open the cited files. Right-click a file or folder and choose **Add to Asset Hub for Deep Analysis** to queue it. Submission feedback appears in the status bar.
+- The default **File Names** mode indexes and searches locally without an account or AI model.
 
 Relevance favors exact names, then prefixes, then other substring matches. In the Applications category, standalone installed `.app` bundles are favored over helpers and temporary copies. This uses name and path rules, not semantic ranking. Date sorting follows dates strictly.
 
@@ -57,7 +58,7 @@ Builds target Apple Silicon / arm64. The declared minimum is macOS 13; local acc
 | A PDF name | `manual .pdf`, Documents | Open the manual |
 | A file needed by another tool | Search its name | Copy Full Path |
 
-Results depend on what has been indexed. An empty query with no filter does not list the entire index. Search does not read document text, perform OCR, or provide semantic, pinyin, or fuzzy matching. Path matching works with individual name components; a literal cross-separator string such as `foo/bar` is not guaranteed to match. Use separate folder keywords such as `/foo /bar`.
+Results depend on what has been indexed. An empty query with no filter does not list the entire index. File Names searches names and paths. Asset Hub provides content search and AI answers. Path matching works with individual name components; a literal cross-separator string such as `foo/bar` is not guaranteed to match. Use separate folder keywords such as `/foo /bar`.
 
 Explicitly selected search locations can override exclusion rules. Default exclusions cover hidden folders, app bundles, Library, and common dependency/build folders such as `node_modules`, `target`, `venv`, `__pycache__`, `dist`, and `build`. Edit them under **My Search Locations → Advanced: Exclusions**.
 

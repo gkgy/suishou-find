@@ -14,6 +14,8 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 use miao_find::index::{self, Category, CompactIndex, IndexDelta, ScanMessage, SortOrder};
+mod asset_hub;
+mod asset_ui;
 #[cfg(target_os = "macos")]
 mod date_history;
 mod design;
@@ -64,6 +66,7 @@ struct BackgroundSync {
 const FLUSH_INTERVAL: Duration = Duration::from_secs(120);
 
 struct MiaoFindApp {
+    assets: asset_ui::AssetBrowser,
     preferences: Preferences,
     personal_mask: Vec<bool>,
     raster: bool,
@@ -130,6 +133,7 @@ impl MiaoFindApp {
                 let count = index.len();
                 let roots = index.roots().to_vec();
                 Self {
+                    assets: asset_ui::AssetBrowser::default(),
                     preferences: Preferences::default(),
                     personal_mask: Vec::new(),
                     raster: false,
@@ -193,6 +197,7 @@ impl MiaoFindApp {
                 }
             }
             Err(error) => Self {
+                assets: asset_ui::AssetBrowser::default(),
                 preferences: Preferences::default(),
                 personal_mask: Vec::new(),
                 raster: false,
@@ -1561,6 +1566,18 @@ impl MiaoFindApp {
             });
     }
 
+    fn perform_file_action(&mut self, action: asset_ui::FileAction) {
+        match action {
+            asset_ui::FileAction::Open(path) => {
+                if let Err(error) = self.open(&path) {
+                    self.status = error;
+                }
+            }
+            asset_ui::FileAction::Reveal(path) => Self::reveal(&path),
+            asset_ui::FileAction::Scan(path) => self.assets.submit_scan(&self.app_context, path),
+        }
+    }
+
     fn reveal(path: &str) {
         let _ = Command::new("/usr/bin/open").args(["-R", path]).spawn();
     }
@@ -1890,6 +1907,7 @@ impl eframe::App for MiaoFindApp {
                 self.date_editor = false;
             }
         }
+        let mut submitted_question = false;
         egui::Panel::top("search_bar")
             .frame(
                 egui::Frame::new()
@@ -1930,10 +1948,16 @@ impl eframe::App for MiaoFindApp {
                             }
                         });
                     });
-                    design::checkbox(ui, &mut self.include_paths, crate::i18n::tr("同时匹配路径"))
+                    if self.assets.mode.is_none() {
+                        design::checkbox(
+                            ui,
+                            &mut self.include_paths,
+                            crate::i18n::tr("同时匹配路径"),
+                        )
                         .on_hover_text(crate::i18n::tr(
                             "开启后，父目录名称也参与匹配，例如用项目名查找项目内文件",
                         ));
+                    }
                     let active = self.hotkey.as_ref().is_some_and(|c| c.active());
                     ui.label(
                         RichText::new(crate::i18n::localized_format!(
@@ -1955,6 +1979,23 @@ impl eframe::App for MiaoFindApp {
                     }
                 });
                 ui.add_space(4.0);
+                if ui
+                    .horizontal(|ui| self.assets.mode_buttons(ui, &self.query))
+                    .inner
+                {
+                    self.focus_search = true;
+                }
+                ui.add_space(4.0);
+                if let Some(mode) = self.assets.mode {
+                    submitted_question = self.assets.toolbar(
+                        ui,
+                        mode,
+                        &mut self.query,
+                        &mut self.focus_search,
+                        !popup_was_open && !dialog_open && !egui::Popup::is_any_open(&context),
+                    );
+                    return;
+                }
                 let response = ui
                     .horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2236,8 +2277,11 @@ impl eframe::App for MiaoFindApp {
                     self.focus_search = false;
                 }
             });
-        self.update_search();
-        self.paging.poll(&mut self.selected_result, &context);
+        if self.assets.mode.is_none() {
+            self.update_search();
+            self.paging.poll(&mut self.selected_result, &context);
+        }
+        let asset_scan_status = self.assets.scan_status();
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
             ui.horizontal_wrapped(|ui| {
@@ -2261,6 +2305,13 @@ impl eframe::App for MiaoFindApp {
                     [230.0_f32.min(ui.available_width() * 0.3), 18.0],
                     egui::Label::new(status).truncate(),
                 );
+                if let Some(message) = &asset_scan_status {
+                    ui.separator();
+                    ui.label(message);
+                }
+                if self.assets.mode.is_some() {
+                    return;
+                }
                 ui.separator();
                 ui.label(crate::i18n::localized_format!(
                     "{} 个结果 · {:.2} ms",
@@ -2282,6 +2333,23 @@ impl eframe::App for MiaoFindApp {
                 }
             });
         });
+        if let Some(mode) = self.assets.mode {
+            let allow_keys = !submitted_question
+                && !popup_was_open
+                && !dialog_open
+                && !egui::Popup::is_any_open(&context);
+            let action = egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(12))
+                .show(root_ui, |ui| self.assets.results(ui, mode, allow_keys))
+                .inner;
+            if let Some(action) = action {
+                self.perform_file_action(action);
+            }
+            if self.scanning {
+                context.request_repaint_after(Duration::from_millis(100));
+            }
+            return;
+        }
         egui::Panel::left("categories")
             .frame(
                 egui::Frame::new()
@@ -2604,19 +2672,10 @@ impl eframe::App for MiaoFindApp {
                             }
                         }
                         response.context_menu(|ui| {
-                            if ui.button(crate::i18n::tr("打开")).clicked() {
-                                if let Err(e) = self.open(&path) {
-                                    self.status = e;
-                                }
-                                ui.close();
-                            }
-                            if ui.button(crate::i18n::tr("在访达中显示")).clicked() {
-                                Self::reveal(&path);
-                                ui.close();
-                            }
-                            if ui.button(crate::i18n::tr("复制完整路径")).clicked() {
-                                ui.ctx().copy_text(path.clone());
-                                ui.close();
+                            if let Some(action) =
+                                asset_ui::file_menu(ui, &path, !self.assets.scan_pending())
+                            {
+                                self.perform_file_action(action);
                             }
                         });
                     }
