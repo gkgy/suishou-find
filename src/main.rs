@@ -31,11 +31,18 @@ use filters::{Preferences, SavedFilter, TimeRange};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use thumbnails::Thumbnails;
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../packaging/app-icon.png");
+
+fn load_app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(APP_ICON_PNG).expect("valid bundled app icon PNG")
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([720.0, 480.0])
+            .with_icon(load_app_icon())
             .with_title(crate::i18n::localized_format!(
                 "随手找 v{}",
                 "Everywhere v{}",
@@ -2704,6 +2711,14 @@ mod tests {
         assert!(!super::is_index_relevant(&EventKind::Access(
             AccessKind::Read
         )));
+    }
+
+    #[test]
+    fn bundled_app_icon_decodes_cleanly() {
+        let icon = super::load_app_icon();
+        assert_eq!(icon.width, 512);
+        assert_eq!(icon.height, 512);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
 }
 
