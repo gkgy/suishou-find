@@ -628,3 +628,100 @@ fn late_fast_results_do_not_overwrite_newer_explicit_ai_results() {
     );
     fast_server.join().unwrap();
 }
+
+#[test]
+fn fast_cancel_stays_idle_across_repeated_set_input_until_edit_or_submit() {
+    let now = Instant::now();
+    let mut search = Search::default();
+    search.set_input(Some(Mode::Fast), "alpha", now);
+    assert!(search.loading(Mode::Fast));
+    assert!(search.cancel(Mode::Fast));
+    assert!(!search.loading(Mode::Fast));
+    assert!(search.fast.due.is_none());
+
+    // Repeated set_input with the unchanged query must NOT re-arm debounce
+    for step in 1..=5 {
+        search.set_input(
+            Some(Mode::Fast),
+            "alpha",
+            now + Duration::from_millis(step * 20),
+        );
+        assert!(!search.loading(Mode::Fast));
+        assert!(search.fast.due.is_none());
+    }
+
+    // Editing the query un-cancels and schedules debounce
+    search.set_input(Some(Mode::Fast), "alpha2", now + Duration::from_millis(200));
+    assert!(search.loading(Mode::Fast));
+    assert!(search.fast.due.is_some());
+
+    // Cancelling again and explicitly submitting (Enter) un-cancels immediately
+    assert!(search.cancel(Mode::Fast));
+    assert!(!search.loading(Mode::Fast));
+    assert!(search.submit_mode(Mode::Fast, now + Duration::from_millis(250), true));
+    assert!(search.loading(Mode::Fast));
+    assert_eq!(search.fast.due, Some(now + Duration::from_millis(250)));
+}
+
+#[test]
+fn hybrid_bypass_cache_clears_existing_in_flight_and_dispatches_immediately() {
+    let (release_slow, gated_slow) = mpsc::channel();
+    let (slow_client, slow_server) = serve(move |_, socket| {
+        let _ = gated_slow.recv_timeout(Duration::from_secs(2));
+        respond(
+            socket,
+            "200 OK",
+            r#"{"matches":[],"sources":[],"answer":"stale slow answer"}"#,
+        );
+    });
+    let (fresh_client, fresh_server) = serve(|request, socket| {
+        assert!(request.line.contains("q=same%20question&mode=hybrid"));
+        respond(
+            socket,
+            "200 OK",
+            r#"{"matches":[],"sources":[],"answer":"fresh replacement answer"}"#,
+        );
+    });
+    let context = egui::Context::default();
+    let t0 = Instant::now();
+    let mut search = Search::default();
+    search.set_input(Some(Mode::Hybrid), "same question", t0);
+    assert!(search.submit_mode(Mode::Hybrid, t0, false));
+    search.tick(&slow_client, &context, t0);
+    assert!(search.loading(Mode::Hybrid));
+    assert!(search.hybrid.in_flight.is_some());
+
+    // Force-submitting with bypass_cache=true while slow_client is still in-flight
+    // must clear the old slot and dispatch the fresh request immediately without deadlocking.
+    let t1 = Instant::now();
+    assert!(search.submit_mode(Mode::Hybrid, t1, true));
+    assert!(search.hybrid.in_flight.is_none());
+    search.tick(&fresh_client, &context, t1);
+    assert!(search.hybrid.in_flight.is_some());
+    wait_until_idle(&mut search, &fresh_client, &context);
+    assert_eq!(
+        search
+            .result(Mode::Hybrid)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .answer
+            .as_deref(),
+        Some("fresh replacement answer")
+    );
+
+    let _ = release_slow.send(());
+    slow_server.join().unwrap();
+    fresh_server.join().unwrap();
+    search.tick(&fresh_client, &context, Instant::now());
+    assert_eq!(
+        search
+            .result(Mode::Hybrid)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .answer
+            .as_deref(),
+        Some("fresh replacement answer")
+    );
+}

@@ -281,6 +281,14 @@ impl Default for Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) fn with_endpoint(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            ..Self::default()
+        }
+    }
+
     fn read_json<T: for<'de> Deserialize<'de>>(
         mut response: ureq::http::Response<ureq::Body>,
     ) -> Result<T, Error> {
@@ -385,6 +393,7 @@ struct ModeSlot {
     query: String,
     sequence: u64,
     due: Option<Instant>,
+    cancelled: bool,
     in_flight: Option<InFlight>,
     result: Option<Result<Results, Error>>,
     result_query: Option<String>,
@@ -491,6 +500,7 @@ impl Search {
             Mode::Fast => {
                 if self.fast.query != trimmed {
                     self.fast.query = trimmed.to_owned();
+                    self.fast.cancelled = false;
                     self.fast.sequence += 1;
                     if trimmed.is_empty() {
                         self.fast.due = None;
@@ -505,7 +515,8 @@ impl Search {
                         self.fast.result_query = None;
                         self.fast.due = Some(now + DEBOUNCE);
                     }
-                } else if !trimmed.is_empty()
+                } else if !self.fast.cancelled
+                    && !trimmed.is_empty()
                     && self.fast.result.is_none()
                     && !self.fast.loading()
                 {
@@ -541,14 +552,17 @@ impl Search {
                 if !bypass_cache
                     && let Some(cached) = self.cache_get(Mode::Fast, &query)
                 {
+                    self.fast.in_flight = None;
+                    self.fast.cancelled = false;
                     self.fast.sequence += 1;
                     self.fast.due = None;
                     self.fast.result = Some(Ok(cached));
                     self.fast.result_query = Some(query);
                     return true;
                 }
-                self.fast.sequence += 1;
                 self.fast.in_flight = None;
+                self.fast.cancelled = false;
+                self.fast.sequence += 1;
                 self.fast.result = None;
                 self.fast.result_query = None;
                 self.fast.due = Some(now);
@@ -565,16 +579,19 @@ impl Search {
                 if !should_bypass
                     && let Some(cached) = self.cache_get(Mode::Hybrid, &query)
                 {
+                    self.hybrid.in_flight = None;
+                    self.hybrid.cancelled = false;
                     self.hybrid.sequence += 1;
                     self.hybrid.due = None;
                     self.hybrid.result = Some(Ok(cached));
                     self.hybrid.result_query = Some(query);
                     return true;
                 }
+                // Clear any existing in-flight request before bumping sequence so bypass_cache
+                // submissions are never blocked by the old slot.
+                self.hybrid.in_flight = None;
+                self.hybrid.cancelled = false;
                 self.hybrid.sequence += 1;
-                if self.hybrid.loading() {
-                    self.hybrid.in_flight = None;
-                }
                 if self.hybrid.result.as_ref().is_some_and(Result::is_err) {
                     self.hybrid.result = None;
                     self.hybrid.result_query = None;
@@ -593,6 +610,7 @@ impl Search {
         slot.sequence += 1;
         slot.due = None;
         slot.in_flight = None;
+        slot.cancelled = true;
         true
     }
 

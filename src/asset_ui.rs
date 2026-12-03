@@ -272,10 +272,7 @@ impl AssetBrowser {
         focus: &mut bool,
         allow_keys: bool,
     ) -> bool {
-        let query_id = ui.make_persistent_id(match mode {
-            Mode::Fast => "asset_query_fast",
-            Mode::Hybrid => "asset_query_hybrid",
-        });
+        let query_id = query_input_id(mode);
         let enter = allow_keys
             && ui.memory(|memory| memory.has_focus(query_id))
             && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter));
@@ -330,6 +327,15 @@ impl AssetBrowser {
             if response.changed() && !hybrid {
                 self.selected = None;
             }
+            if enter {
+                // Always consume Enter when the search input is focused so it can never
+                // leak to the results list and accidentally open a previously selected file.
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                if loading || current_query.trim().is_empty() {
+                    response.request_focus();
+                }
+                submit = true;
+            }
             if hybrid {
                 if loading {
                     if ui
@@ -344,7 +350,6 @@ impl AssetBrowser {
                         crate::primary_button(tr("提问")).min_size(egui::vec2(96.0, 40.0)),
                     );
                     if (ask.clicked() || enter) && !current_query.trim().is_empty() {
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                         self.record_history(&current_query);
                         self.search.submit_mode(Mode::Hybrid, now, false);
                         self.selected = None;
@@ -353,7 +358,6 @@ impl AssetBrowser {
                     }
                 }
             } else if enter && !current_query.trim().is_empty() {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 self.search.submit_mode(Mode::Fast, now, true);
                 self.selected = None;
                 self.reset_scroll = true;
@@ -643,7 +647,9 @@ impl AssetBrowser {
                 }
                 keyboard_selection = true;
             }
-            if let Some(row) = self.selected
+            let query_focused = ui.memory(|memory| memory.has_focus(query_input_id(mode)));
+            if !query_focused
+                && let Some(row) = self.selected
                 && row < result.files.len()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
@@ -821,24 +827,55 @@ impl AssetBrowser {
             } => {
                 let display_name = name.clone();
                 let queued_count = *queued;
-                if let Some(result) = in_flight.as_ref().and_then(asset_hub::poll) {
-                    *in_flight = None;
-                    match result {
-                        Ok(health) => {
-                            self.health = Some(Ok(health.clone()));
-                            self.health_checked_at = Some(now);
-                            if health.queued == 0 && health.active == 0 {
-                                self.search.clear_cache();
-                                next_state = Some(ScanState::Finished(localized_format!(
-                                    "「{display_name}」资产解析已完成",
-                                    "Asset analysis finished for \"{display_name}\""
-                                )));
-                            } else {
-                                *consecutive_errors = 0;
-                                *next_poll_at = now + SCAN_POLL_INTERVAL;
-                                context.request_repaint_after(SCAN_POLL_INTERVAL);
+                if let Some(rx) = in_flight.as_ref() {
+                    if let Some(result) = asset_hub::poll(rx) {
+                        *in_flight = None;
+                        match result {
+                            Ok(health) => {
+                                self.health = Some(Ok(health.clone()));
+                                self.health_checked_at = Some(now);
+                                if health.queued == 0 && health.active == 0 {
+                                    self.search.clear_cache();
+                                    next_state = Some(ScanState::Finished(localized_format!(
+                                        "「{display_name}」资产解析已完成",
+                                        "Asset analysis finished for \"{display_name}\""
+                                    )));
+                                } else {
+                                    *consecutive_errors = 0;
+                                    *next_poll_at = now + SCAN_POLL_INTERVAL;
+                                    context.request_repaint_after(SCAN_POLL_INTERVAL);
+                                }
+                            }
+                            Err(_) => {
+                                *consecutive_errors += 1;
+                                if *consecutive_errors >= SCAN_POLL_MAX_ERRORS {
+                                    next_state = Some(ScanState::Finished(localized_format!(
+                                        "已提交「{display_name}」解析（入队 {queued_count} 项），状态轮询中断",
+                                        "Queued \"{display_name}\" ({queued_count} items); status polling stopped"
+                                    )));
+                                } else {
+                                    *next_poll_at = now + SCAN_POLL_INTERVAL;
+                                    context.request_repaint_after(SCAN_POLL_INTERVAL);
+                                }
                             }
                         }
+                    } else if now.saturating_duration_since(*started_at) >= SCAN_POLL_TIMEOUT {
+                        *in_flight = None;
+                        next_state = Some(ScanState::Finished(localized_format!(
+                            "「{display_name}」仍在后台解析中（已入队 {queued_count} 项）",
+                            "\"{display_name}\" is still processing in the background ({queued_count} queued)"
+                        )));
+                    }
+                } else if now.saturating_duration_since(*started_at) >= SCAN_POLL_TIMEOUT {
+                    next_state = Some(ScanState::Finished(localized_format!(
+                        "「{display_name}」仍在后台解析中（已入队 {queued_count} 项）",
+                        "\"{display_name}\" is still processing in the background ({queued_count} queued)"
+                    )));
+                } else if now >= *next_poll_at {
+                    *next_poll_at = now + SCAN_POLL_INTERVAL;
+                    let client = self.client.clone();
+                    match asset_hub::background(context, move || client.health()) {
+                        Ok(receiver) => *in_flight = Some(receiver),
                         Err(_) => {
                             *consecutive_errors += 1;
                             if *consecutive_errors >= SCAN_POLL_MAX_ERRORS {
@@ -847,24 +884,8 @@ impl AssetBrowser {
                                     "Queued \"{display_name}\" ({queued_count} items); status polling stopped"
                                 )));
                             } else {
-                                *next_poll_at = now + SCAN_POLL_INTERVAL;
                                 context.request_repaint_after(SCAN_POLL_INTERVAL);
                             }
-                        }
-                    }
-                } else if now.saturating_duration_since(*started_at) >= SCAN_POLL_TIMEOUT {
-                    next_state = Some(ScanState::Finished(localized_format!(
-                        "「{display_name}」仍在后台解析中（已入队 {queued_count} 项）",
-                        "\"{display_name}\" is still processing in the background ({queued_count} queued)"
-                    )));
-                } else if now >= *next_poll_at {
-                    let client = self.client.clone();
-                    match asset_hub::background(context, move || client.health()) {
-                        Ok(receiver) => *in_flight = Some(receiver),
-                        Err(_) => {
-                            *consecutive_errors += 1;
-                            *next_poll_at = now + SCAN_POLL_INTERVAL;
-                            context.request_repaint_after(SCAN_POLL_INTERVAL);
                         }
                     }
                 } else {
@@ -890,6 +911,13 @@ impl AssetBrowser {
             ScanState::Finished(message) => Some(message.clone()),
         }
     }
+}
+
+fn query_input_id(mode: Mode) -> egui::Id {
+    egui::Id::new(match mode {
+        Mode::Fast => "asset_query_fast",
+        Mode::Hybrid => "asset_query_hybrid",
+    })
 }
 
 fn file_display_name(path: &str) -> &str {
@@ -1149,5 +1177,300 @@ mod tests {
         assert!(status.contains("guide.pdf"));
         assert!(matches!(browser.scan_state, ScanState::Finished(_)));
         assert_eq!(browser.health.as_ref().unwrap().as_ref().unwrap().assets, 100);
+    }
+
+    #[test]
+    fn scan_polling_prevents_concurrent_health_storm_and_respects_error_limit() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "expected one /health request");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            accepted_server.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf);
+            // Hold response until test verifies repeated frames did not spawn extra requests
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let body = r#"{"status":"ok","assets":42,"queued":0,"active":0}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            // Ensure no second stray connection arrives
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "no concurrent second /health poll should be spawned"
+            );
+        });
+
+        let context = egui::Context::default();
+        let now = Instant::now();
+        let mut browser = AssetBrowser {
+            client: Client::with_endpoint(format!("http://{addr}")),
+            scan_state: ScanState::Polling {
+                name: "deck.pdf".into(),
+                queued: 1,
+                started_at: now,
+                next_poll_at: now - Duration::from_secs(1),
+                in_flight: None,
+                consecutive_errors: 0,
+            },
+            ..AssetBrowser::default()
+        };
+
+        // Call scan_status 10 times across rapid UI frames while the single /health call is blocked
+        for _ in 0..10 {
+            let status = browser.scan_status(&context).unwrap();
+            assert!(status.contains("deck.pdf"));
+            assert!(matches!(
+                browser.scan_state,
+                ScanState::Polling {
+                    in_flight: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(browser.scan_state, ScanState::Finished(_)) {
+            assert!(Instant::now() < deadline, "polling did not finish");
+            let _ = browser.scan_status(&context);
+            thread::sleep(Duration::from_millis(2));
+        }
+        server.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Verify consecutive error cap stops polling cleanly
+        let mut err_browser = AssetBrowser {
+            scan_state: ScanState::Polling {
+                name: "broken.pdf".into(),
+                queued: 3,
+                started_at: Instant::now(),
+                next_poll_at: Instant::now() + Duration::from_secs(60),
+                in_flight: None,
+                consecutive_errors: 0,
+            },
+            ..AssetBrowser::default()
+        };
+        for attempt in 1..=SCAN_POLL_MAX_ERRORS {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Err(Error::Offline)).unwrap();
+            if let ScanState::Polling { in_flight, .. } = &mut err_browser.scan_state {
+                *in_flight = Some(rx);
+            }
+            let _ = err_browser.scan_status(&context);
+            if attempt < SCAN_POLL_MAX_ERRORS {
+                assert!(matches!(err_browser.scan_state, ScanState::Polling { .. }));
+            } else {
+                assert!(matches!(err_browser.scan_state, ScanState::Finished(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_esc_cancels_first_then_clears_query_without_looping() {
+        let context = egui::Context::default();
+        crate::install_chinese_font(&context);
+        let mut browser = AssetBrowser {
+            mode: Some(Mode::Fast),
+            fast_query: "hello".into(),
+            ..AssetBrowser::default()
+        };
+        browser
+            .search
+            .set_input(Some(Mode::Fast), "hello", Instant::now());
+        assert!(browser.search.loading(Mode::Fast));
+
+        let run_toolbar = |browser: &mut AssetBrowser, events: Vec<egui::Event>| {
+            let mut focus = false;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = browser.toolbar(ui, Mode::Fast, &mut focus, true);
+                },
+            );
+            output.textures_delta.clear();
+        };
+
+        let esc_event = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+
+        // First Esc: cancels in-flight/debounced Fast search, preserves query, does NOT re-arm
+        run_toolbar(&mut browser, esc_event());
+        assert!(!browser.search.loading(Mode::Fast));
+        assert_eq!(browser.fast_query, "hello");
+
+        // Next idle frame: must remain un-armed (no infinite restart loop)
+        run_toolbar(&mut browser, vec![]);
+        assert!(!browser.search.loading(Mode::Fast));
+        assert_eq!(browser.fast_query, "hello");
+
+        // Second Esc: clears the query cleanly
+        run_toolbar(&mut browser, esc_event());
+        assert!(browser.fast_query.is_empty());
+        assert!(!browser.search.loading(Mode::Fast));
+    }
+
+    #[test]
+    fn focused_search_input_enter_never_opens_selected_file() {
+        let sample_results = || Results {
+            files: vec![Hit {
+                name: Some("doc.md".into()),
+                abs_path: "/tmp/doc.md".into(),
+                snippet: Some("excerpt".into()),
+            }],
+            answer: Some("Existing answer".into()),
+            degraded: false,
+            graph_status: Some("success".into()),
+        };
+
+        // Case 1: Hybrid focused with empty query and an existing selected row
+        // Case 2: Hybrid focused while loading with an existing selected row
+        // Case 3: Fast focused with empty query and an existing selected row
+        for (mode, query, start_loading) in [
+            (Mode::Hybrid, "", false),
+            (Mode::Hybrid, "pending question", true),
+            (Mode::Fast, "", false),
+        ] {
+            let context = egui::Context::default();
+            crate::install_chinese_font(&context);
+            let mut browser = AssetBrowser {
+                mode: Some(mode),
+                selected: Some(0),
+                ..AssetBrowser::default()
+            };
+            match mode {
+                Mode::Fast => browser.fast_query = query.into(),
+                Mode::Hybrid => browser.hybrid_query = query.into(),
+            }
+            browser
+                .search
+                .set_result_for_test(mode, Ok(sample_results()));
+            if start_loading {
+                let now = Instant::now();
+                browser.search.set_input(Some(mode), query, now);
+                browser.search.submit_mode(mode, now + Duration::from_secs(60), false);
+                assert!(browser.search.loading(mode));
+            }
+
+            // Frame 1: focus the search input box
+            let mut focus = true;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 480.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = browser.toolbar(ui, mode, &mut focus, true);
+                    let _ = browser.results(ui, mode, true);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(context.memory(|m| m.has_focus(query_input_id(mode))));
+
+            // Frame 2: press Enter while search input is focused
+            let mut action_via_flow = None;
+            let mut action_direct = None;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 480.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    let submitted = browser.toolbar(ui, mode, &mut focus, true);
+                    action_via_flow = browser.results(ui, mode, !submitted);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                action_via_flow.is_none(),
+                "Enter in focused {mode:?} input (loading={start_loading}, query={query:?}) must not open selected file"
+            );
+            assert!(
+                context.memory(|m| m.has_focus(query_input_id(mode))),
+                "focus should stay in {mode:?} input when Enter is pressed on empty/loading box"
+            );
+
+            // Frame 3: defense-in-depth — even if results() receives allow_keys=true while input is focused
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 480.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    action_direct = browser.results(ui, mode, true);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(
+                action_direct.is_none(),
+                "results() must also ignore Enter while {mode:?} search input has focus"
+            );
+        }
     }
 }
