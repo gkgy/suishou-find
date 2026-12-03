@@ -204,23 +204,61 @@ fn translate(text: &str) -> &str {
         "问AI" => "Ask AI",
         "输入问题，按回车提问" => "Type a question and press Enter",
         "搜索资产库中的文件正文" => "Search file contents in Asset Hub",
+        "搜索资产库中的文件正文（按回车立即刷新）" => {
+            "Search file contents in Asset Hub (press Enter to refresh)"
+        }
         "提问" => "Ask",
+        "最近提问" => "Recent",
         "重试" => "Retry",
         "正在生成回答…" => "Generating an answer…",
         "正在搜索正文…" => "Searching file contents…",
         "AI 综合解答" => "AI Answer",
+        "一键复制" => "Copy",
+        "已复制" => "Copied",
+        "当前本地 AI 算力忙碌，已秒级回退为精确检索" => {
+            "Local AI is busy; fell back to fast exact search"
+        }
+        "重新用 AI 生成" => "Regenerate with AI",
         "资产盘活未返回回答" => "Asset Hub returned no answer",
         "引用原文件" => "Source Files",
+        "精确检索命中文件" => "Matching Files",
         "没有引用原文件" => "No source files cited",
         "完整路径" => "Full Path",
         "匹配片段" => "Matching Excerpt",
+        "用 AI 提问" => "Ask AI",
+        "用 AI 提问此文件" => "Ask AI About This File",
         "加入资产库深度解析" => "Add to Asset Hub for Deep Analysis",
         "正在提交资产解析…" => "Queuing asset analysis…",
         "已送入资产盘活后台解析" => "Queued for analysis in Asset Hub",
+        "正在检测资产库…" => "Checking Asset Hub…",
+        "正在连接本机资产库（127.0.0.1:8020）" => {
+            "Connecting to local Asset Hub (127.0.0.1:8020)"
+        }
+        "资产库未连接" => "Asset Hub offline",
+        "点击重新检测" => "Click to retry",
+        "AI 未连接" => "AI offline",
+        "AI 算力忙碌" => "AI busy",
+        "解析中" => "Processing",
+        "后台补扫中" => "Background scan",
+        "未连接" => "Offline",
+        "算力让行/忙碌" => "Busy / yielding",
+        "就绪" => "Ready",
+        "运行中" => "Running",
+        "空闲" => "Idle",
+        "点击刷新状态" => "Click to refresh status",
         "资产盘活后台未启动（127.0.0.1:8020）" => {
             "Asset Hub is offline (127.0.0.1:8020)"
         }
         "资产盘活请求超时，请重试" => "Asset Hub request timed out. Try again.",
+        "AI 生成回答超时（超过 110 秒），本地算力可能正忙，请稍后重试" => {
+            "AI answer timed out (over 110s). Local AI may be busy; try again later."
+        }
+        "搜正文请求超时（超过 5 秒），请重试" => {
+            "Content search timed out (over 5s). Try again."
+        }
+        "资产盘活请求超时（超过 5 秒），请重试" => {
+            "Asset Hub request timed out (over 5s). Try again."
+        }
         "无法读取资产盘活的响应" => "Could not read the Asset Hub response",
         "没有可加入资产库的文件" => "No eligible files to add to Asset Hub",
         "资产盘活请求失败，请重试" => "Asset Hub request failed. Try again.",
@@ -287,5 +325,10 @@ mod tests {
             super::translate("my project 随手找.txt"),
             "my project 随手找.txt"
         );
+        assert_eq!(super::translate("一键复制"), "Copy");
+        assert_eq!(super::translate("已复制"), "Copied");
+        assert_eq!(super::translate("重新用 AI 生成"), "Regenerate with AI");
+        assert_eq!(super::translate("用 AI 提问此文件"), "Ask AI About This File");
+        assert_eq!(super::translate("资产库未连接"), "Asset Hub offline");
     }
 }

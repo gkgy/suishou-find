@@ -8,6 +8,12 @@ Remember a word in a file name or a project folder? Start there, narrow by type 
 
 Created by **随性人啊** · [Bilibili](https://space.bilibili.com/8580292) · [Releases](https://github.com/gkgy/suishou-find/releases) · [Product slides in Chinese](docs/intro.html)
 
+## 0.5.9: File Contents & Ask AI polish
+
+- **Faster File Contents search:** 120 ms debounce with instant Enter refresh/retry, shared HTTP connection pool, 24-entry in-memory cache, and single-line folded excerpts in table cells (full multi-line excerpt on hover).
+- **Smoother Ask AI workflow:** independent query drafts across File Names / File Contents / Ask AI (`⌘1` / `⌘2` / `⌘3`), preserved AI answers across edits and mode switches, live elapsed timer and Cancel button (Esc cancels immediately without blocking the next question), lightweight Markdown formatting with selectable text and one-click Copy, and recent 10-question history chips.
+- **Clear degradation & Asset Hub integration:** explicit fallback banner with **Regenerate with AI** and full matching excerpts when local AI is busy, non-blocking top-bar health badge, completion status polling after queuing files for analysis, and **Ask AI About This File** from the context menu and preview panel.
+
 ## 0.5.7 startup cache
 
 Full-disk search and date sorting use the existing 0.5.6 cache. Missing entries are repaired in batches of up to 2,048. The first upgraded launch uses the saved dates. After a clean quit, later launches replay macOS file events to refresh dates for indexed paths. If the system journal has a gap, use Index → Rebuild Index for a complete refresh.

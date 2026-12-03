@@ -23,6 +23,7 @@ mod filters;
 mod fonts;
 mod i18n;
 mod icons;
+mod markdown;
 mod paging;
 mod preview;
 mod shortcut;
@@ -1482,6 +1483,16 @@ impl MiaoFindApp {
                     {
                         Self::reveal(&path);
                     }
+                    if ui
+                        .add_sized(
+                            [120.0, 36.0],
+                            egui::Button::new(crate::i18n::tr("用 AI 提问")),
+                        )
+                        .clicked()
+                    {
+                        self.assets.ask_about_file(&self.app_context, &path);
+                        self.focus_search = true;
+                    }
                 });
             });
         egui::ScrollArea::vertical()
@@ -1582,6 +1593,10 @@ impl MiaoFindApp {
             }
             asset_ui::FileAction::Reveal(path) => Self::reveal(&path),
             asset_ui::FileAction::Scan(path) => self.assets.submit_scan(&self.app_context, path),
+            asset_ui::FileAction::AskAi(path) => {
+                self.assets.ask_about_file(&self.app_context, &path);
+                self.focus_search = true;
+            }
         }
     }
 
@@ -1699,13 +1714,20 @@ fn category_icon(kind: Category) -> &'static str {
     }
 }
 
+fn cached_home_dir() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        directories::BaseDirs::new().map(|base| base.home_dir().to_string_lossy().into_owned())
+    })
+    .as_deref()
+}
+
 fn short_path(path: &str) -> String {
-    let Some(base) = directories::BaseDirs::new() else {
+    let Some(home) = cached_home_dir() else {
         return path.to_owned();
     };
-    let home = base.home_dir().to_string_lossy();
     if let Some(rest) = path
-        .strip_prefix(home.as_ref())
+        .strip_prefix(home)
         .filter(|v| v.is_empty() || v.starts_with('/'))
     {
         format!("~{rest}")
@@ -1915,6 +1937,23 @@ impl eframe::App for MiaoFindApp {
             }
         }
         let mut submitted_question = false;
+        if !popup_was_open && !dialog_open && !egui::Popup::is_any_open(&context) {
+            let target = context.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1) {
+                    Some(None)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2) {
+                    Some(Some(asset_hub::Mode::Fast))
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3) {
+                    Some(Some(asset_hub::Mode::Hybrid))
+                } else {
+                    None
+                }
+            });
+            if let Some(target) = target {
+                self.assets.switch_mode(target, &context);
+                self.focus_search = true;
+            }
+        }
         egui::Panel::top("search_bar")
             .frame(
                 egui::Frame::new()
@@ -1986,10 +2025,7 @@ impl eframe::App for MiaoFindApp {
                     }
                 });
                 ui.add_space(4.0);
-                if ui
-                    .horizontal(|ui| self.assets.mode_buttons(ui, &self.query))
-                    .inner
-                {
+                if ui.horizontal(|ui| self.assets.mode_buttons(ui)).inner {
                     self.focus_search = true;
                 }
                 ui.add_space(4.0);
@@ -1997,7 +2033,6 @@ impl eframe::App for MiaoFindApp {
                     submitted_question = self.assets.toolbar(
                         ui,
                         mode,
-                        &mut self.query,
                         &mut self.focus_search,
                         !popup_was_open && !dialog_open && !egui::Popup::is_any_open(&context),
                     );
@@ -2288,7 +2323,7 @@ impl eframe::App for MiaoFindApp {
             self.update_search();
             self.paging.poll(&mut self.selected_result, &context);
         }
-        let asset_scan_status = self.assets.scan_status();
+        let asset_scan_status = self.assets.scan_status(&context);
         egui::Panel::bottom("status_bar").show(root_ui, |ui| {
             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
             ui.horizontal_wrapped(|ui| {
@@ -2719,6 +2754,22 @@ mod tests {
         assert_eq!(icon.width, 512);
         assert_eq!(icon.height, 512);
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    }
+
+    #[test]
+    fn short_path_uses_cached_home_dir_without_breaking_non_home_paths() {
+        assert_eq!(super::short_path("/Applications/Safari.app"), "/Applications/Safari.app");
+        if let Some(home) = super::cached_home_dir() {
+            assert_eq!(super::short_path(home), "~");
+            assert_eq!(
+                super::short_path(&format!("{home}/Documents/report.pdf")),
+                "~/Documents/report.pdf"
+            );
+            assert_eq!(
+                super::short_path(&format!("{home}-other/file.txt")),
+                format!("{home}-other/file.txt")
+            );
+        }
     }
 }
 
