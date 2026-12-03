@@ -20,7 +20,7 @@ Full-disk search and date sorting use the existing 0.5.6 cache. Missing entries 
 - **All Locations by default:** choose **My Search Locations…** and check the folders you want, then apply. This filters the existing index; it does not automatically index a new folder.
 - **Quick Filters:** use built-in searches, create a combination of criteria, save the current filter, or manage your saved filters. Removing a filter does not delete files.
 
-Download the [v0.5.7 release for Apple Silicon](https://github.com/gkgy/suishou-find/releases/tag/v0.5.7) or build from source below.
+Download the [latest release for Apple Silicon](https://github.com/gkgy/suishou-find/releases/latest) or build from source below.
 
 ## Features
 

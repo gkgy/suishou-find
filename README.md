@@ -98,7 +98,7 @@ HTML 介绍更新为 18 页，加入资料范围、七天筛选、缩略图、�
 
 当前发布的 App 为 **Apple Silicon / arm64** 版本，最低系统版本声明为 macOS 13；已在 M5 Max Mac Studio 上实际运行验证。其他 macOS 版本及 Intel Mac 尚未验收。
 
-1. 从 [Releases](https://github.com/gkgy/suishou-find/releases/latest) 下载 `SuishouFind-v0.5.7-macOS-arm64.zip`。
+1. 从 [Releases](https://github.com/gkgy/suishou-find/releases/latest) 下载 `SuishouFind-v0.5.8-macOS-arm64.zip`。
 2. 解压，将 **随手找.app** 拖到“应用程序”，然后打开。
 3. 点击 **索引 → 选择位置…**，建议先选常用的资料、下载或项目目录。
 4. 首次扫描完成后输入关键词，再按需要切换分类。
