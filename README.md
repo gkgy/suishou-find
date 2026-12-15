@@ -8,6 +8,38 @@
 
 **作者：随性人啊** · [来 B 站认识我](https://space.bilibili.com/8580292) · [下载 Mac 版](https://github.com/gkgy/suishou-find/releases/latest) · [功能介绍幻灯片](docs/intro.html)
 
+## 开箱下载（macOS Apple Silicon）
+
+> **[下载最新 macOS 安装包（GitHub Releases）](https://github.com/gkgy/suishou-find/releases/latest)**（支持 Apple Silicon / arm64，最低 macOS 13）
+
+- **安装**：下载最新 `.dmg`（或 `.zip`），将 **随手找.app** 拖入「应用程序」文件夹即可使用。
+- **首次打开说明**：发行包使用临时签名，尚未经过 Apple 公证；如 macOS 提示无法验证开发者，请前往 **系统设置 → 隐私与安全性 → 仍要打开** 放行。默认 `⌥ Space` 随时呼出，纯本地索引，无需账号、联网或外部服务。
+
+## 引擎性能实测（100 万仿 macOS 全盘条目）
+
+基于确定性 100 万条仿 macOS 全盘合成索引快照实测（与优化前基线同机同快照对照，结果摘要逐条一致）：
+
+| 核心指标 | 优化前 | 优化后 | 提升 / 说明 |
+|---|---:|---:|---|
+| 综合全套查询中位耗时（含名称 / 路径 / 过滤 / 分页） | `717.0 ms` | **`264.6 ms`** | **2.71× 提速** |
+| 高频路径 + 图片过滤（`/output` + 图片 + 最近 7 天） | `9.11 ms` | **`1.03 ms`** | **8.83× 提速** |
+| 高频单字查询（`a`） | — | — | **5.81× 提速** |
+| CPU User 耗时 | — | — | **4.96× 降耗** |
+| 峰值内存占用（Peak RSS） | — | **`95.1 MB`** | 百万级条目低内存常驻 |
+| 工程与质量约束 | — | **零新增依赖 · 零新增 `unsafe`** | **114 / 114 项测试全绿**（含全角/Unicode 空白排序修复） |
+
+本地一键复现（完全使用合成数据，不触碰本机真实目录与索引）：
+
+```bash
+# 1. 生成 100 万条仿 macOS 全盘合成索引快照
+cargo run --locked --release --bin bench-synthetic -- --generate /tmp/suishou-bench --entries 1000000
+
+# 2. 运行全套查询、路径、过滤与分页基准并输出分项耗时
+cargo run --locked --release --bin bench-synthetic -- --run /tmp/suishou-bench --rounds 1 --timings
+```
+
+> 注：以上数据仅衡量内存索引加载、查询、筛选与分页计算，不含界面绘制、图片解码与磁盘扫描；不同机型与索引规模的耗时会有差异。
+
 ## 它能做什么
 
 - **名称搜索**：默认只匹配文件或文件夹名称；勾选顶部“同时匹配路径”后，父目录名称也参与搜索。支持中文、英文、扩展名和各级目录名关键词；英文采用 ASCII 大小写不敏感匹配。
@@ -104,8 +136,8 @@ HTML 介绍更新为 18 页，加入资料范围、七天筛选、缩略图、�
 
 当前发布的 App 为 **Apple Silicon / arm64** 版本，最低系统版本声明为 macOS 13；已在 M5 Max Mac Studio 上实际运行验证。其他 macOS 版本及 Intel Mac 尚未验收。
 
-1. 从 [Releases](https://github.com/gkgy/suishou-find/releases/latest) 下载 `SuishouFind-v0.5.9-macOS-arm64.zip`。
-2. 解压，将 **随手找.app** 拖到“应用程序”，然后打开。
+1. 从 [Releases](https://github.com/gkgy/suishou-find/releases/latest) 下载最新的 Apple Silicon 安装包（`.dmg` 或 `.zip`）。
+2. 双击挂载 `.dmg`（或解压 `.zip`），将 **随手找.app** 拖到“应用程序”，然后打开。
 3. 点击 **索引 → 选择位置…**，建议先选常用的资料、下载或项目目录。
 4. 首次扫描完成后输入关键词，再按需要切换分类。
 
@@ -235,6 +267,11 @@ cargo run --locked --release --bin bench-search -- /path/to/index-v3.bin
 升级到 0.4.0 后，旧索引会在后台补充修改日期；完成前仍可搜索，排序控件暂时不可用，完成后自动启用最新排序。首次补充需要读取索引项目的文件元数据，耗时取决于磁盘、项目数量与权限；0.4.0 至 0.5.6 随后仍会在每次启动时核对文件元数据。0.5.7 改为复用缓存并回放系统变更记录。
 
 主索引仍为 MIAOIDX3，新增独立日期缓存 `modified-v1.bin`，无需重建原索引。索引位于 `~/Library/Application Support/com.gkgy.MiaoFind/`，窗口设置位于 `~/Library/Application Support/随手找/`。索引包含文件名和目录结构，建议只保留在自己的设备上。扫描范围受 macOS 权限约束；无法访问的位置不会被完整收录。网络挂载位置可手动选择，其扫描和监听表现取决于文件系统，尚未保证。
+
+## 进阶场景
+
+- **纯文件名与路径极速检索**：免费开源版「随手找」已覆盖全盘秒搜、路径 / 分类 / 时间组合筛选与一键定位，纯本地运行、开箱即用。
+- **海量工程与办公文档内容检索**：如果需要对海量 **CAD / PDF / Excel / 工程图纸** 做本地离线内容语义检索与私有知识库搭建，欢迎关注微信公众号 **「随性人啊」**，获取进阶工具与本地部署实践分享。
 
 ## 关于作者
 
