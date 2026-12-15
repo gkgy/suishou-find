@@ -221,27 +221,64 @@ impl CompactIndex {
         roots: &[PathBuf],
         exclusions: &[String],
     ) {
-        let roots: HashSet<u64> = roots
+        let root_list: Vec<u64> = roots
             .iter()
             .map(|p| hash_path(&p.to_string_lossy()))
             .collect();
+        let root_set: Option<HashSet<u64>> = (root_list.len() > 16)
+            .then(|| root_list.iter().copied().collect());
+        let is_root = |hash: u64| match &root_set {
+            Some(set) => set.contains(&hash),
+            None => root_list.contains(&hash),
+        };
         let excluded_names: HashSet<&str> = exclusions.iter().map(String::as_str).collect();
         let hide_bundle_contents = excluded_names.contains("*.app");
-        for (id, record) in self.records.iter().enumerate().skip(mask.len()) {
-            let name = self.name(id);
-            let parent = record.parent as usize;
-            let excluded = self.is_dir(id)
-                && (excluded_names.contains(name)
-                    || (excluded_names.contains(".*") && name.starts_with('.')));
-            mask.push(
-                roots.contains(&self.path_hashes[id])
-                    || (!excluded
-                        && record.parent != NO_PARENT
-                        && mask[parent]
+        let hide_hidden = excluded_names.contains(".*");
+        let start_id = mask.len();
+        let total = self.records.len();
+        if start_id >= total {
+            return;
+        }
+        mask.reserve(total - start_id);
+        // Track per-directory whether children inherit personal membership, so non-directory
+        // files (~90% of records) never touch NameStore or re-check their parent's bundle status.
+        let mut child_allowed = Vec::with_capacity(total - start_id);
+        for id in start_id..total {
+            let record = self.records[id];
+            let parent = record.parent;
+            let parent_allows = if parent == NO_PARENT {
+                false
+            } else {
+                let p = parent as usize;
+                if p >= start_id {
+                    child_allowed[p - start_id]
+                } else {
+                    mask[p]
                         && !(hide_bundle_contents
-                            && self.name(parent).ends_with(".app")
-                            && !roots.contains(&self.path_hashes[parent]))),
-            );
+                            && self.name(p).ends_with(".app")
+                            && !is_root(self.path_hashes[p]))
+                }
+            };
+            if record.flags & DIRECTORY == 0 {
+                let allowed = parent_allows || is_root(self.path_hashes[id]);
+                mask.push(allowed);
+                child_allowed.push(false);
+            } else {
+                let root_hit = is_root(self.path_hashes[id]);
+                let name = self.name(id);
+                let allowed = if root_hit {
+                    true
+                } else if !parent_allows {
+                    false
+                } else {
+                    !(excluded_names.contains(name)
+                        || (hide_hidden && name.starts_with('.')))
+                };
+                let allows_children =
+                    allowed && !(hide_bundle_contents && !root_hit && name.ends_with(".app"));
+                mask.push(allowed);
+                child_allowed.push(allows_children);
+            }
         }
     }
 
@@ -568,19 +605,33 @@ fn load_dates(index: &mut CompactIndex, path: &Path) -> Result<(), String> {
     }
     // The writer emits the same order as the index. Stream directly into
     // records on a normal launch, checking every path before accepting its date.
+    const DATE_CHUNK_ENTRIES: usize = 4096;
+    let mut chunk_buf = vec![0u8; DATE_CHUNK_ENTRIES * 16];
     if count == index.active_count as u64 {
         let mut aligned = true;
         let mut complete = true;
-        for (&expected, record) in index.path_hashes.iter().zip(&mut index.records) {
-            if record.flags & ALIVE == 0 {
-                continue;
+        let mut iter = index
+            .path_hashes
+            .iter()
+            .zip(&mut index.records)
+            .filter(|(_, r)| r.flags & ALIVE != 0);
+        let mut remaining = count as usize;
+        'aligned_loop: while remaining > 0 {
+            let batch = remaining.min(DATE_CHUNK_ENTRIES);
+            let slice = &mut chunk_buf[..batch * 16];
+            reader.read_exact(slice).map_err(|e| e.to_string())?;
+            for entry in slice.chunks_exact(16) {
+                let (&expected, record) = iter.next().unwrap();
+                let hash = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+                if hash != expected {
+                    aligned = false;
+                    break 'aligned_loop;
+                }
+                let modified = i64::from_le_bytes(entry[8..16].try_into().unwrap());
+                record.modified = modified;
+                complete &= modified != UNCACHED_DATE;
             }
-            if read_u64(&mut reader)? != expected {
-                aligned = false;
-                break;
-            }
-            record.modified = read_u64(&mut reader)? as i64;
-            complete &= record.modified != UNCACHED_DATE;
+            remaining -= batch;
         }
         if aligned {
             index.dates_ready = complete;
@@ -591,10 +642,17 @@ fn load_dates(index: &mut CompactIndex, path: &Path) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     let mut dates = HashMap::with_capacity(count as usize);
-    for _ in 0..count {
-        let hash = read_u64(&mut reader)?;
-        let date = read_u64(&mut reader)? as i64;
-        dates.insert(hash, date);
+    let mut remaining = count as usize;
+    while remaining > 0 {
+        let batch = remaining.min(DATE_CHUNK_ENTRIES);
+        let slice = &mut chunk_buf[..batch * 16];
+        reader.read_exact(slice).map_err(|e| e.to_string())?;
+        for entry in slice.chunks_exact(16) {
+            let hash = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+            let date = i64::from_le_bytes(entry[8..16].try_into().unwrap());
+            dates.insert(hash, date);
+        }
+        remaining -= batch;
     }
     index.dates_ready = index
         .path_hashes
@@ -650,7 +708,17 @@ pub fn search_sorted_with_scope(
     if limit == 0 {
         return Vec::new();
     }
-    let results = search_filtered_with_scope(index, query, usize::MAX, category, include_paths);
+    let results = collect_matching_ids(
+        index,
+        query,
+        category,
+        include_paths,
+        None,
+        None,
+        None,
+        false,
+        false,
+    );
     sort_hits(index, query, limit, category, order, results)
 }
 
@@ -695,12 +763,32 @@ pub fn default_personal_exclusions() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
+#[inline]
 pub fn previewable_image(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["png", "jpg", "jpeg", "webp", "gif"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-    })
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let start = len.saturating_sub(5);
+    let mut dot = None;
+    let mut i = len;
+    while i > start {
+        i -= 1;
+        if bytes[i] == b'.' {
+            dot = Some(i);
+            break;
+        }
+    }
+    let Some(dot) = dot else {
+        return false;
+    };
+    let ext = &bytes[dot + 1..];
+    if ext.len() < 3 || ext.len() > 4 {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    for (dst, &src) in buf.iter_mut().zip(ext) {
+        *dst = src.to_ascii_lowercase();
+    }
+    matches!(&buf[..ext.len()], b"png" | b"jpg" | b"jpeg" | b"webp" | b"gif")
 }
 pub fn search_with_options(
     index: &CompactIndex,
@@ -778,44 +866,153 @@ fn matching_hits(
     {
         return (String::new(), Vec::new());
     }
-    let (path_terms, name_terms): (Vec<_>, Vec<_>) =
-        query.split_whitespace().partition(|t| t.contains('/'));
-    let name_query = name_terms.join(" ");
-    let mut hits = if name_query.is_empty() {
-        index
+    let has_slash = query.contains('/');
+    let (path_query, name_query) = if has_slash {
+        let mut path_parts = Vec::new();
+        let mut name_parts = Vec::new();
+        for term in query.split_whitespace() {
+            if term.contains('/') {
+                path_parts.push(term.trim_matches('/'));
+            } else {
+                name_parts.push(term);
+            }
+        }
+        (Some(path_parts.join(" ")), name_parts.join(" "))
+    } else {
+        (None, query.to_owned())
+    };
+
+    let check_cheap = |id: usize, record: &Record| -> bool {
+        if record.flags & ALIVE == 0 {
+            return false;
+        }
+        if !date_matches(index.modified(id), since, until) {
+            return false;
+        }
+        if personal.is_some_and(|m| !m.get(id).copied().unwrap_or(false)) {
+            return false;
+        }
+        if raster {
+            if record.flags & DIRECTORY != 0 || !previewable_image(index.name(id)) {
+                return false;
+            }
+            if category != Category::All && category != Category::Image {
+                return false;
+            }
+            return true;
+        }
+        category == Category::All || index.category(id) == category
+    };
+
+    // Fast path when no explicit `/path` terms are present.
+    let Some(path_query) = path_query else {
+        if name_query.trim().is_empty() {
+            let hits = index
+                .records
+                .par_iter()
+                .enumerate()
+                .filter_map(|(id, record)| check_cheap(id, record).then_some(id))
+                .collect();
+            return (String::new(), hits);
+        }
+        let hits = collect_matching_ids(
+            index,
+            &name_query,
+            category,
+            include_paths,
+            personal,
+            since,
+            until,
+            raster,
+            false,
+        );
+        return (name_query, hits);
+    };
+
+    // Explicit `/path` terms exist: empty trimmed path query matches nothing.
+    let Some(path_matcher) = TokenMatcher::new(&path_query) else {
+        return (name_query, Vec::new());
+    };
+    let path_required = path_matcher.required();
+    let dir_path_masks = propagate_directory_masks(index, &path_matcher);
+
+    if name_query.trim().is_empty() {
+        let hits = index
             .records
             .par_iter()
             .enumerate()
-            .filter_map(|(id, _)| {
-                (index.is_alive(id)
-                    && (category == Category::All || index.category(id) == category)
-                    && personal.is_none_or(|m| m.get(id).copied().unwrap_or(false))
-                    && date_matches(index.modified(id), since, until))
-                .then_some(id)
+            .filter_map(|(id, record)| {
+                if !check_cheap(id, record) {
+                    return None;
+                }
+                let matched = if record.flags & DIRECTORY != 0 {
+                    dir_path_masks[id] == path_required
+                } else {
+                    let inherited = if record.parent == NO_PARENT {
+                        0
+                    } else {
+                        dir_path_masks[record.parent as usize]
+                    };
+                    inherited == path_required
+                        || (inherited | path_matcher.mask_missing(index.name(id), path_required & !inherited))
+                            == path_required
+                };
+                matched.then_some(id)
             })
-            .collect::<Vec<_>>()
-    } else {
-        search_filtered_with_scope(index, &name_query, usize::MAX, category, include_paths)
-    };
-    if !path_terms.is_empty() {
-        let path_query = path_terms
-            .iter()
-            .map(|t| t.trim_matches('/'))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let path_hits =
-            search_filtered_with_scope(index, &path_query, usize::MAX, Category::All, true);
-        let mut membership = vec![false; index.records.len()];
-        for id in path_hits {
-            membership[id] = true;
-        }
-        hits.retain(|id| membership[*id]);
+            .collect();
+        return (String::new(), hits);
     }
-    hits.retain(|id| {
-        (!raster || (index.category(*id) == Category::Image && previewable_image(index.name(*id))))
-            && personal.is_none_or(|m| m.get(*id).copied().unwrap_or(false))
-            && date_matches(index.modified(*id), since, until)
-    });
+
+    let Some(name_matcher) = TokenMatcher::new(&name_query) else {
+        return (name_query, Vec::new());
+    };
+    let name_required = name_matcher.required();
+    let dir_name_masks = include_paths.then(|| propagate_directory_masks(index, &name_matcher));
+
+    let hits = index
+        .records
+        .par_iter()
+        .enumerate()
+        .filter_map(|(id, record)| {
+            if !check_cheap(id, record) {
+                return None;
+            }
+            let path_ok = if record.flags & DIRECTORY != 0 {
+                dir_path_masks[id] == path_required
+            } else {
+                let inherited = if record.parent == NO_PARENT {
+                    0
+                } else {
+                    dir_path_masks[record.parent as usize]
+                };
+                inherited == path_required
+                    || (inherited | path_matcher.mask_missing(index.name(id), path_required & !inherited))
+                        == path_required
+            };
+            if !path_ok {
+                return None;
+            }
+            let name_ok = match &dir_name_masks {
+                None => name_matcher.matches_all(index.name(id)),
+                Some(dmasks) => {
+                    if record.flags & DIRECTORY != 0 {
+                        dmasks[id] == name_required
+                    } else {
+                        let inherited = if record.parent == NO_PARENT {
+                            0
+                        } else {
+                            dmasks[record.parent as usize]
+                        };
+                        inherited == name_required
+                            || (inherited
+                                | name_matcher.mask_missing(index.name(id), name_required & !inherited))
+                                == name_required
+                    }
+                }
+            };
+            name_ok.then_some(id)
+        })
+        .collect();
     (name_query, hits)
 }
 
@@ -836,6 +1033,17 @@ fn date_range_boundaries_and_unknown_dates() {
     assert!(date_matches(None, None, None));
 }
 
+#[inline]
+fn name_prefix(bytes: &[u8]) -> u64 {
+    if bytes.len() >= 8 {
+        u64::from_be_bytes(bytes[..8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(buf)
+    }
+}
+
 fn sort_hits(
     index: &CompactIndex,
     query: &str,
@@ -844,37 +1052,63 @@ fn sort_hits(
     order: SortOrder,
     mut results: Vec<usize>,
 ) -> Vec<usize> {
-    if order == SortOrder::Relevance {
-        let query: Vec<u8> = query
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
-        // Cache ranking once per hit; comparisons never rebuild full paths.
-        let mut ranked: Vec<_> = results
-            .into_iter()
-            .map(|id| {
-                let (app_tier, quality) = rank_key(index, id, &query, category);
-                (id, app_tier, quality)
-            })
-            .collect();
-        let compare = |a: &(usize, u8, u8), b: &(usize, u8, u8)| {
-            (a.1, a.2)
-                .cmp(&(b.1, b.2))
-                .then_with(|| index.name(a.0).cmp(index.name(b.0)))
-                .then_with(|| a.0.cmp(&b.0))
+    if results.is_empty() {
+        return results;
+    }
+    if order == SortOrder::Relevance || order == SortOrder::Name {
+        let query_bytes: Vec<u8> = if order == SortOrder::Relevance {
+            query
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .map(|b| b.to_ascii_lowercase())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let build_key = |id: usize| {
+            let record = index.records[id];
+            let name_bytes = index
+                .names
+                .slice(record.name_start as usize, record.name_len as usize);
+            let (tier, quality) = if order == SortOrder::Relevance {
+                rank_key_bytes(index, id, name_bytes, &query_bytes, category)
+            } else {
+                (0, 0)
+            };
+            NameKey {
+                prefix: name_prefix(name_bytes),
+                id: id as u32,
+                offset: record.name_start,
+                len: record.name_len,
+                tier,
+                quality,
+            }
+        };
+        // Cache ranking + 8-byte name prefix once per hit; most comparisons avoid NameStore reads.
+        let mut ranked: Vec<NameKey> = if results.len() >= 16_384 {
+            results.into_par_iter().map(build_key).collect()
+        } else {
+            results.into_iter().map(build_key).collect()
+        };
+        let names = &index.names;
+        let compare = |a: &NameKey, b: &NameKey| {
+            (a.tier, a.quality, a.prefix)
+                .cmp(&(b.tier, b.quality, b.prefix))
+                .then_with(|| {
+                    names
+                        .slice(a.offset as usize, a.len as usize)
+                        .cmp(names.slice(b.offset as usize, b.len as usize))
+                })
+                .then_with(|| a.id.cmp(&b.id))
         };
         if ranked.len() > limit {
             ranked.select_nth_unstable_by(limit, compare);
             ranked.truncate(limit);
         }
         ranked.sort_unstable_by(compare);
-        return ranked.into_iter().map(|r| r.0).collect();
+        return ranked.into_iter().map(|r| r.id as usize).collect();
     }
     let compare = |a: &usize, b: &usize| {
-        if order == SortOrder::Name {
-            return index.name(*a).cmp(index.name(*b)).then_with(|| a.cmp(b));
-        }
         match (index.modified(*a), index.modified(*b)) {
             (Some(a_date), Some(b_date)) => {
                 let cmp = if order == SortOrder::Latest {
@@ -897,22 +1131,39 @@ fn sort_hits(
     results
 }
 
-fn rank_key(index: &CompactIndex, id: usize, query: &[u8], category: Category) -> (u8, u8) {
-    let name = index.name(id);
-    let stem = name.strip_suffix(".app").unwrap_or(name);
-    let normalized = || {
-        stem.bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .map(|b| b.to_ascii_lowercase())
-    };
-    let quality = if normalized().eq(query.iter().copied()) {
-        0
-    } else if normalized().take(query.len()).eq(query.iter().copied()) {
-        1
+#[inline]
+fn rank_key_bytes(
+    index: &CompactIndex,
+    id: usize,
+    name_bytes: &[u8],
+    query: &[u8],
+    category: Category,
+) -> (u8, u8) {
+    let stem = name_bytes.strip_suffix(b".app").unwrap_or(name_bytes);
+    let mut qi = 0usize;
+    let mut prefix_ok = true;
+    let mut extra = false;
+    for &b in stem {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if qi < query.len() {
+            if b.to_ascii_lowercase() != query[qi] {
+                prefix_ok = false;
+                break;
+            }
+            qi += 1;
+        } else {
+            extra = true;
+            break;
+        }
+    }
+    let quality = if prefix_ok && qi == query.len() {
+        if extra { 1 } else { 0 }
     } else {
         2
     };
-    let app_tier = if category == Category::Application && name.ends_with(".app") {
+    let app_tier = if category == Category::Application && name_bytes.ends_with(b".app") {
         let path = index.path(id);
         if path.contains(".app/") {
             3
@@ -934,8 +1185,10 @@ fn rank_key(index: &CompactIndex, id: usize, query: &[u8], category: Category) -
 pub struct SearchSession {
     keys: PageKeys,
     order: SortOrder,
+    pivots: Vec<usize>,
 }
 struct NameKey {
+    prefix: u64,
     id: u32,
     offset: u32,
     len: u16,
@@ -972,42 +1225,56 @@ impl SearchSession {
             raster,
         );
         let keys = if matches!(order, SortOrder::Latest | SortOrder::Oldest) {
-            PageKeys::Dates(
-                hits.into_iter()
-                    .map(|id| (id as u32, index.modified(id).unwrap_or(UNKNOWN_DATE)))
-                    .collect(),
-            )
+            let map_date = |id: usize| (id as u32, index.modified(id).unwrap_or(UNKNOWN_DATE));
+            let dates = if hits.len() >= 16_384 {
+                hits.into_par_iter().map(map_date).collect()
+            } else {
+                hits.into_iter().map(map_date).collect()
+            };
+            PageKeys::Dates(dates)
         } else {
-            let query: Vec<u8> = name_query
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .map(|b| b.to_ascii_lowercase())
-                .collect();
-            let keys = hits
-                .into_iter()
-                .map(|id| {
-                    let record = index.records[id];
-                    let (tier, quality) = if order == SortOrder::Relevance {
-                        rank_key(index, id, &query, category)
-                    } else {
-                        (0, 0)
-                    };
-                    let key = NameKey {
-                        id: id as u32,
-                        offset: record.name_start,
-                        len: record.name_len,
-                        tier,
-                        quality,
-                    };
-                    key
-                })
-                .collect();
+            let query: Vec<u8> = if order == SortOrder::Relevance {
+                name_query
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let build_key = |id: usize| {
+                let record = index.records[id];
+                let name_bytes =
+                    index.names.slice(record.name_start as usize, record.name_len as usize);
+                let (tier, quality) = if order == SortOrder::Relevance {
+                    rank_key_bytes(index, id, name_bytes, &query, category)
+                } else {
+                    (0, 0)
+                };
+                NameKey {
+                    prefix: name_prefix(name_bytes),
+                    id: id as u32,
+                    offset: record.name_start,
+                    len: record.name_len,
+                    tier,
+                    quality,
+                }
+            };
+            let keys = if hits.len() >= 16_384 {
+                hits.into_par_iter().map(build_key).collect()
+            } else {
+                hits.into_iter().map(build_key).collect()
+            };
             PageKeys::Names {
                 keys,
                 names: index.names.clone(),
             }
         };
-        Self { keys, order }
+        Self {
+            keys,
+            order,
+            pivots: Vec::new(),
+        }
     }
     pub fn total(&self) -> usize {
         match &self.keys {
@@ -1023,16 +1290,16 @@ impl SearchSession {
         match &mut self.keys {
             PageKeys::Names { keys, names } => {
                 let compare = |a: &NameKey, b: &NameKey| {
-                    (a.tier, a.quality)
-                        .cmp(&(b.tier, b.quality))
+                    (a.tier, a.quality, a.prefix)
+                        .cmp(&(b.tier, b.quality, b.prefix))
                         .then_with(|| {
-                            let name =
-                                |key: &NameKey| names.slice(key.offset as usize, key.len as usize);
-                            name(a).cmp(name(b))
+                            names
+                                .slice(a.offset as usize, a.len as usize)
+                                .cmp(names.slice(b.offset as usize, b.len as usize))
                         })
                         .then_with(|| a.id.cmp(&b.id))
                 };
-                window(keys, start, size, compare)
+                window(keys, &mut self.pivots, start, size, compare)
                     .iter()
                     .map(|k| k.id as usize)
                     .collect()
@@ -1051,7 +1318,7 @@ impl SearchSession {
                         })
                         .then_with(|| a.0.cmp(&b.0))
                 };
-                window(keys, start, size, compare)
+                window(keys, &mut self.pivots, start, size, compare)
                     .iter()
                     .map(|k| k.0 as usize)
                     .collect()
@@ -1059,22 +1326,43 @@ impl SearchSession {
         }
     }
 }
-fn window<T, F: Fn(&T, &T) -> std::cmp::Ordering + Copy>(
-    keys: &mut [T],
+fn record_pivot(pivots: &mut Vec<usize>, pos: usize) {
+    if let Err(idx) = pivots.binary_search(&pos) {
+        pivots.insert(idx, pos);
+    }
+}
+fn window<'a, T, F: Fn(&T, &T) -> std::cmp::Ordering + Copy>(
+    keys: &'a mut [T],
+    pivots: &mut Vec<usize>,
     start: usize,
     size: usize,
     compare: F,
-) -> &mut [T] {
-    if start > 0 {
-        keys.select_nth_unstable_by(start, compare);
+) -> &'a mut [T] {
+    let total = keys.len();
+    let end = start.saturating_add(size).min(total);
+    // Strict total order (unique ID tiebreaker) guarantees that every previously
+    // partitioned pivot permanently bounds the slice we need to partition next.
+    let lo = pivots
+        .iter()
+        .rev()
+        .copied()
+        .find(|&p| p <= start)
+        .unwrap_or(0);
+    let hi = pivots
+        .iter()
+        .copied()
+        .find(|&p| p >= end)
+        .unwrap_or(total);
+    if start > lo {
+        keys[lo..hi].select_nth_unstable_by(start - lo, compare);
+        record_pivot(pivots, start);
     }
-    let tail = &mut keys[start..];
-    let len = size.min(tail.len());
-    if len < tail.len() {
-        tail.select_nth_unstable_by(len, compare);
+    if end < hi {
+        keys[start..hi].select_nth_unstable_by(end - start, compare);
+        record_pivot(pivots, end);
     }
-    tail[..len].sort_unstable_by(compare);
-    &mut tail[..len]
+    keys[start..end].sort_unstable_by(compare);
+    &mut keys[start..end]
 }
 
 pub fn warm_up_parallel_search() {
@@ -1313,21 +1601,25 @@ pub fn load_compact(path: &Path) -> Result<CompactIndex, String> {
     // event should not force a reallocation of the full loaded tables.
     let capacity = count + (count / 128).min(32_768);
     let mut records = Vec::with_capacity(capacity);
-    for _ in 0..count {
-        let parent = read_u32(&mut reader)?;
-        let name_start = read_u32(&mut reader)?;
-        let name_len = read_u16(&mut reader)?;
-        let mut flags = [0; 2];
+    const RECORD_CHUNK: usize = 4096;
+    let mut rec_buf = vec![0u8; RECORD_CHUNK * 12];
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(RECORD_CHUNK);
+        let slice = &mut rec_buf[..batch * 12];
         reader
-            .read_exact(&mut flags)
+            .read_exact(slice)
             .map_err(|error| error.to_string())?;
-        records.push(Record {
-            parent,
-            name_start,
-            name_len,
-            flags: flags[0] & (ALIVE | DIRECTORY),
-            modified: UNCACHED_DATE,
-        });
+        for raw in slice.chunks_exact(12) {
+            records.push(Record {
+                parent: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                name_start: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                name_len: u16::from_le_bytes(raw[8..10].try_into().unwrap()),
+                flags: raw[10] & (ALIVE | DIRECTORY),
+                modified: UNCACHED_DATE,
+            });
+        }
+        remaining -= batch;
     }
     let names_offset = reader.stream_position().map_err(|e| e.to_string())?;
     let file_len = reader
@@ -1402,8 +1694,8 @@ pub fn scan(roots: Vec<PathBuf>, sender: Sender<ScanMessage>) {
             return;
         }
         let started = Instant::now();
-        let entries = Arc::new(Mutex::new(Vec::new()));
-        let count = Arc::new(AtomicUsize::new(0));
+        let entries = Mutex::new(Vec::new());
+        let count = AtomicUsize::new(0);
         let mut builder = WalkBuilder::new(&roots[0]);
         for root in roots.iter().skip(1) {
             builder.add(root);
@@ -1416,30 +1708,13 @@ pub fn scan(roots: Vec<PathBuf>, sender: Sender<ScanMessage>) {
             .follow_links(false)
             .filter_entry(|entry| !should_skip(entry.path()))
             .threads(std::thread::available_parallelism().map_or(4, usize::from));
-        builder.build_parallel().run(|| {
-            let entries = Arc::clone(&entries);
-            let count = Arc::clone(&count);
-            let sender = sender.clone();
-            Box::new(move |item| {
-                let Ok(item) = item else {
-                    return WalkState::Continue;
-                };
-                if let Some(entry) =
-                    make_flat(item.path(), item.file_type().map(|kind| kind.is_dir()))
-                {
-                    entries.lock().expect("scan lock poisoned").push(entry);
-                    let current = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if current.is_multiple_of(2_000) {
-                        let _ = sender.send(ScanMessage::Progress(current));
-                    }
-                }
-                WalkState::Continue
-            })
-        });
-        let flat = Arc::try_unwrap(entries)
-            .expect("scan workers active")
-            .into_inner()
-            .expect("scan lock poisoned");
+        let mut visitor = ScanVisitors {
+            output: &entries,
+            count: &count,
+            sender: &sender,
+        };
+        builder.build_parallel().visit(&mut visitor);
+        let flat = entries.into_inner().expect("scan lock poisoned");
         if flat.is_empty() {
             let _ = sender.send(ScanMessage::Failed("没有读取到任何文件".to_owned()));
             return;
@@ -1478,12 +1753,72 @@ fn make_flat(path: &Path, known_is_dir: Option<bool>) -> Option<FlatEntry> {
 }
 
 fn directory_map(records: &[Record], hashes: &[u64]) -> HashMap<u64, u32> {
-    records
+    let dir_count = records
         .iter()
-        .enumerate()
-        .filter(|(_, record)| record.flags & (ALIVE | DIRECTORY) == ALIVE | DIRECTORY)
-        .map(|(id, _)| (hashes[id], id as u32))
-        .collect()
+        .filter(|record| record.flags & (ALIVE | DIRECTORY) == ALIVE | DIRECTORY)
+        .count();
+    let mut map = HashMap::with_capacity(dir_count);
+    for (id, record) in records.iter().enumerate() {
+        if record.flags & (ALIVE | DIRECTORY) == ALIVE | DIRECTORY {
+            map.insert(hashes[id], id as u32);
+        }
+    }
+    map
+}
+
+struct ScanVisitors<'a> {
+    output: &'a Mutex<Vec<FlatEntry>>,
+    count: &'a AtomicUsize,
+    sender: &'a Sender<ScanMessage>,
+}
+struct ScanVisitor<'a> {
+    output: &'a Mutex<Vec<FlatEntry>>,
+    count: &'a AtomicUsize,
+    sender: &'a Sender<ScanMessage>,
+    entries: Vec<FlatEntry>,
+    local_count: usize,
+}
+impl<'s> ignore::ParallelVisitorBuilder<'s> for ScanVisitors<'s> {
+    fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
+        Box::new(ScanVisitor {
+            output: self.output,
+            count: self.count,
+            sender: self.sender,
+            entries: Vec::with_capacity(2048),
+            local_count: 0,
+        })
+    }
+}
+impl ignore::ParallelVisitor for ScanVisitor<'_> {
+    fn visit(&mut self, item: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
+        let Ok(item) = item else {
+            return WalkState::Continue;
+        };
+        if let Some(entry) = make_flat(item.path(), item.file_type().map(|kind| kind.is_dir())) {
+            self.entries.push(entry);
+            self.local_count += 1;
+            if self.local_count >= 512 {
+                let prev = self.count.fetch_add(self.local_count, Ordering::Relaxed);
+                let next = prev + self.local_count;
+                self.local_count = 0;
+                if prev / 2_000 != next / 2_000 {
+                    let _ = self.sender.send(ScanMessage::Progress(next));
+                }
+            }
+        }
+        WalkState::Continue
+    }
+}
+impl Drop for ScanVisitor<'_> {
+    fn drop(&mut self) {
+        if self.local_count > 0 {
+            self.count.fetch_add(self.local_count, Ordering::Relaxed);
+        }
+        if !self.entries.is_empty() {
+            let mut out = self.output.lock().expect("scan lock poisoned");
+            out.append(&mut self.entries);
+        }
+    }
 }
 
 /// A worker only needs the indexed directory IDs, never a copy of all file records.
@@ -1883,70 +2218,369 @@ impl Category {
         }
     }
 }
+#[inline]
 pub fn classify(name: &str, is_dir: bool) -> Category {
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if ext.eq_ignore_ascii_case("app") && is_dir {
-        return Category::Application;
-    }
+    let bytes = name.as_bytes();
+    let len = bytes.len();
     if is_dir {
+        if len >= 4 && bytes[len - 4..].eq_ignore_ascii_case(b".app") {
+            return Category::Application;
+        }
         return Category::Folder;
     }
+    // Longest known extension is "numbers" (7 bytes); only inspect the last 8 bytes for '.'.
+    let start = len.saturating_sub(8);
+    let mut dot = None;
+    let mut i = len;
+    while i > start {
+        i -= 1;
+        if bytes[i] == b'.' {
+            dot = Some(i);
+            break;
+        }
+    }
+    let Some(dot) = dot else {
+        return Category::Other;
+    };
+    let ext = &bytes[dot + 1..];
+    if ext.is_empty() || ext.len() > 7 {
+        return Category::Other;
+    }
+    let mut buf = [0u8; 7];
+    for (dst, &src) in buf.iter_mut().zip(ext) {
+        *dst = src.to_ascii_lowercase();
+    }
     // Classification only examines metadata already in memory; it opens no files.
-    let groups: &[(Category, &[&str])] = &[
-        (
-            Category::Document,
-            &[
-                "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "rtf", "pages",
-                "numbers", "key", "epub", "csv", "odt", "ods", "odp",
-            ],
-        ),
-        (
-            Category::Image,
-            &[
-                "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg",
-                "avif", "ico", "icns", "psd", "raw", "dng",
-            ],
-        ),
-        (
-            Category::Audio,
-            &[
-                "mp3", "wav", "m4a", "aac", "flac", "aiff", "ogg", "opus", "wma", "mid", "midi",
-            ],
-        ),
-        (
-            Category::Video,
-            &[
-                "mp4", "mov", "mkv", "avi", "webm", "m4v", "mpeg", "mpg", "ts", "wmv",
-            ],
-        ),
-        (Category::Application, &["exe", "msi", "pkg", "dmg"]),
-        (
-            Category::Archive,
-            &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "tgz"],
-        ),
-        (
-            Category::Code,
-            &[
-                "rs", "py", "js", "ts", "tsx", "jsx", "swift", "c", "h", "cpp", "hpp", "java",
-                "go", "rb", "sh", "zsh", "html", "css", "json", "yaml", "yml", "toml", "xml",
-                "sql", "ipynb",
-            ],
-        ),
-    ];
-    groups
-        .iter()
-        .find_map(|(kind, extensions)| {
-            extensions
-                .iter()
-                .any(|value| ext.eq_ignore_ascii_case(value))
-                .then_some(*kind)
-        })
-        .unwrap_or(Category::Other)
+    match &buf[..ext.len()] {
+        b"pdf" | b"doc" | b"docx" | b"xls" | b"xlsx" | b"ppt" | b"pptx" | b"txt" | b"md"
+        | b"rtf" | b"pages" | b"numbers" | b"key" | b"epub" | b"csv" | b"odt" | b"ods"
+        | b"odp" => Category::Document,
+        b"jpg" | b"jpeg" | b"png" | b"gif" | b"webp" | b"heic" | b"heif" | b"tif" | b"tiff"
+        | b"bmp" | b"svg" | b"avif" | b"ico" | b"icns" | b"psd" | b"raw" | b"dng" => {
+            Category::Image
+        }
+        b"mp3" | b"wav" | b"m4a" | b"aac" | b"flac" | b"aiff" | b"ogg" | b"opus" | b"wma"
+        | b"mid" | b"midi" => Category::Audio,
+        b"mp4" | b"mov" | b"mkv" | b"avi" | b"webm" | b"m4v" | b"mpeg" | b"mpg" | b"ts"
+        | b"wmv" => Category::Video,
+        b"exe" | b"msi" | b"pkg" | b"dmg" => Category::Application,
+        b"zip" | b"7z" | b"rar" | b"tar" | b"gz" | b"bz2" | b"xz" | b"zst" | b"tgz" => {
+            Category::Archive
+        }
+        b"rs" | b"py" | b"js" | b"tsx" | b"jsx" | b"swift" | b"c" | b"h" | b"cpp" | b"hpp"
+        | b"java" | b"go" | b"rb" | b"sh" | b"zsh" | b"html" | b"css" | b"json" | b"yaml"
+        | b"yml" | b"toml" | b"xml" | b"sql" | b"ipynb" => Category::Code,
+        _ => Category::Other,
+    }
 }
 impl CompactIndex {
+    #[inline]
     pub fn category(&self, entry_id: usize) -> Category {
         classify(self.name(entry_id), self.is_dir(entry_id))
     }
+}
+
+enum SingleMatcher {
+    ByteAlpha(u8),
+    ByteExact(u8),
+    Exact(Vec<u8>),
+    AsciiCi {
+        lower: Vec<u8>,
+        first: u8,
+        first_is_alpha: bool,
+    },
+}
+
+impl SingleMatcher {
+    fn new(token: &str) -> Self {
+        let bytes = token.as_bytes();
+        if bytes.len() == 1 {
+            let b = bytes[0];
+            if b.is_ascii_alphabetic() {
+                Self::ByteAlpha(b | 0x20)
+            } else {
+                Self::ByteExact(b)
+            }
+        } else if bytes.iter().any(u8::is_ascii_alphabetic) {
+            let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let first = lower[0];
+            Self::AsciiCi {
+                first_is_alpha: first.is_ascii_alphabetic(),
+                first,
+                lower,
+            }
+        } else {
+            Self::Exact(bytes.to_vec())
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, hay: &[u8]) -> bool {
+        match self {
+            Self::ByteAlpha(lo) => hay.iter().any(|&c| (c | 0x20) == *lo),
+            Self::ByteExact(b) => hay.contains(b),
+            Self::Exact(needle) => {
+                let nlen = needle.len();
+                if hay.len() < nlen {
+                    return false;
+                }
+                let first = needle[0];
+                let last = needle[nlen - 1];
+                let end = hay.len() - nlen + 1;
+                let mut i = 0;
+                while i < end {
+                    if hay[i] == first && hay[i + nlen - 1] == last {
+                        if nlen <= 2 || hay[i + 1..i + nlen - 1] == needle[1..nlen - 1] {
+                            return true;
+                        }
+                    }
+                    i += 1;
+                }
+                false
+            }
+            Self::AsciiCi {
+                lower,
+                first,
+                first_is_alpha,
+            } => {
+                let nlen = lower.len();
+                if hay.len() < nlen {
+                    return false;
+                }
+                let end = hay.len() - nlen + 1;
+                let first = *first;
+                if *first_is_alpha {
+                    let mut i = 0;
+                    while i < end {
+                        if (hay[i] | 0x20) == first {
+                            let mut j = 1;
+                            while j < nlen && hay[i + j].to_ascii_lowercase() == lower[j] {
+                                j += 1;
+                            }
+                            if j == nlen {
+                                return true;
+                            }
+                        }
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while i < end {
+                        if hay[i] == first {
+                            let mut j = 1;
+                            while j < nlen && hay[i + j].to_ascii_lowercase() == lower[j] {
+                                j += 1;
+                            }
+                            if j == nlen {
+                                return true;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+enum TokenMatcher {
+    Single(SingleMatcher),
+    Few {
+        tokens: Vec<SingleMatcher>,
+        required: u8,
+    },
+    Many {
+        ac: aho_corasick::AhoCorasick,
+        required: u8,
+    },
+}
+
+impl TokenMatcher {
+    fn new(query: &str) -> Option<Self> {
+        let mut tokens: Vec<&str> = query
+            .split_whitespace()
+            .filter(|token| !token.is_empty())
+            .collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        if tokens.is_empty() {
+            return None;
+        }
+        tokens.truncate(8);
+        if tokens.len() == 1 {
+            return Some(Self::Single(SingleMatcher::new(tokens[0])));
+        }
+        let required = ((1u16 << tokens.len()) - 1) as u8;
+        if tokens.len() <= 4 {
+            // Check longer/more selective tokens first for faster short-circuiting.
+            tokens.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+            return Some(Self::Few {
+                tokens: tokens.into_iter().map(SingleMatcher::new).collect(),
+                required,
+            });
+        }
+        let ac = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(&tokens)
+            .ok()?;
+        Some(Self::Many { ac, required })
+    }
+
+    #[inline]
+    fn required(&self) -> u8 {
+        match self {
+            Self::Single(_) => 1,
+            Self::Few { required, .. } | Self::Many { required, .. } => *required,
+        }
+    }
+
+    #[inline]
+    fn matches_all(&self, name: &str) -> bool {
+        let hay = name.as_bytes();
+        match self {
+            Self::Single(m) => m.is_match(hay),
+            Self::Few { tokens, .. } => tokens.iter().all(|m| m.is_match(hay)),
+            Self::Many { ac, required } => {
+                let mut mask = 0u8;
+                for found in ac.find_overlapping_iter(hay) {
+                    mask |= 1u8 << found.pattern().as_usize();
+                    if mask == *required {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn mask_missing(&self, name: &str, needed: u8) -> u8 {
+        if needed == 0 {
+            return 0;
+        }
+        let hay = name.as_bytes();
+        match self {
+            Self::Single(m) => u8::from(m.is_match(hay)),
+            Self::Few { tokens, .. } => {
+                let mut mask = 0u8;
+                for (i, m) in tokens.iter().enumerate() {
+                    let bit = 1u8 << i;
+                    if needed & bit != 0 && m.is_match(hay) {
+                        mask |= bit;
+                    }
+                }
+                mask
+            }
+            Self::Many { ac, required } => {
+                let mut mask = 0u8;
+                for found in ac.find_overlapping_iter(hay) {
+                    mask |= 1u8 << found.pattern().as_usize();
+                    if (mask & needed) == needed || mask == *required {
+                        break;
+                    }
+                }
+                mask
+            }
+        }
+    }
+}
+
+/// Compute cumulative ancestor+self token masks for directories only,
+/// leveraging the `parent < id` topological invariant of `CompactIndex`.
+fn propagate_directory_masks(index: &CompactIndex, matcher: &TokenMatcher) -> Vec<u8> {
+    let required = matcher.required();
+    let mut masks = vec![0u8; index.records.len()];
+    masks
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(id, slot)| {
+            if index.records[id].flags & DIRECTORY != 0 {
+                *slot = matcher.mask_missing(index.name(id), required);
+            }
+        });
+    for (id, record) in index.records.iter().enumerate() {
+        if record.flags & DIRECTORY != 0 && record.parent != NO_PARENT {
+            masks[id] |= masks[record.parent as usize];
+        }
+    }
+    masks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_matching_ids(
+    index: &CompactIndex,
+    query: &str,
+    category: Category,
+    include_paths: bool,
+    personal: Option<&[bool]>,
+    since: Option<i64>,
+    until: Option<i64>,
+    raster: bool,
+    _need_sorted: bool,
+) -> Vec<usize> {
+    let Some(matcher) = TokenMatcher::new(query) else {
+        return Vec::new();
+    };
+    let check_cheap = |id: usize, record: &Record| -> bool {
+        if record.flags & ALIVE == 0 {
+            return false;
+        }
+        if !date_matches(index.modified(id), since, until) {
+            return false;
+        }
+        if personal.is_some_and(|m| !m.get(id).copied().unwrap_or(false)) {
+            return false;
+        }
+        if raster {
+            if record.flags & DIRECTORY != 0 || !previewable_image(index.name(id)) {
+                return false;
+            }
+            if category != Category::All && category != Category::Image {
+                return false;
+            }
+            return true;
+        }
+        category == Category::All || index.category(id) == category
+    };
+
+    // Indexed parallel `collect` preserves ascending ID order without `take_any` atomic contention.
+    if !include_paths {
+        return index
+            .records
+            .par_iter()
+            .enumerate()
+            .filter_map(|(id, record)| {
+                (check_cheap(id, record) && matcher.matches_all(index.name(id))).then_some(id)
+            })
+            .collect();
+    }
+
+    let required = matcher.required();
+    let dir_masks = propagate_directory_masks(index, &matcher);
+    index
+        .records
+        .par_iter()
+        .enumerate()
+        .filter_map(|(id, record)| {
+            if !check_cheap(id, record) {
+                return None;
+            }
+            let matched = if record.flags & DIRECTORY != 0 {
+                dir_masks[id] == required
+            } else {
+                let inherited = if record.parent == NO_PARENT {
+                    0
+                } else {
+                    dir_masks[record.parent as usize]
+                };
+                inherited == required
+                    || (inherited | matcher.mask_missing(index.name(id), required & !inherited))
+                        == required
+            };
+            matched.then_some(id)
+        })
+        .collect()
 }
 
 pub fn search(index: &CompactIndex, query: &str, limit: usize) -> Vec<usize> {
@@ -1968,47 +2602,38 @@ pub fn search_filtered_with_scope(
     category: Category,
     include_paths: bool,
 ) -> Vec<usize> {
-    let mut tokens: Vec<&str> = query
-        .split_whitespace()
-        .filter(|token| !token.is_empty())
-        .collect();
-    tokens.sort_unstable();
-    tokens.dedup();
-    if tokens.is_empty() || limit == 0 {
+    if limit == 0 {
         return Vec::new();
     }
-    tokens.truncate(8);
-    let Ok(matcher) = AhoCorasickBuilder::new()
-        .ascii_case_insensitive(true)
-        .build(&tokens)
-    else {
+    if limit == usize::MAX {
+        return collect_matching_ids(
+            index,
+            query,
+            category,
+            include_paths,
+            None,
+            None,
+            None,
+            false,
+            true,
+        );
+    }
+    let Some(matcher) = TokenMatcher::new(query) else {
         return Vec::new();
     };
-    let required = ((1u16 << tokens.len()) - 1) as u8;
+    let required = matcher.required();
     let eligible =
         |entry_id: usize| category == Category::All || index.category(entry_id) == category;
-    let match_mask = |entry_id: usize| {
-        let name = index.name(entry_id);
-        if tokens.len() == 1 {
-            return u8::from(matcher.is_match(name));
-        }
-        let mut mask = 0u8;
-        for found in matcher.find_overlapping_iter(name) {
-            mask |= 1u8 << found.pattern().as_usize();
-            if mask == required {
-                break;
-            }
-        }
-        mask
-    };
-    // Name-only searches do not need one byte of inherited path masks per record.
+
+    // Name-only searches with a finite limit can exit early without ancestor masks.
     if !include_paths {
         let mut results: Vec<_> = index
             .records
             .par_iter()
             .enumerate()
-            .filter_map(|(id, _)| {
-                (index.is_alive(id) && eligible(id) && match_mask(id) == required).then_some(id)
+            .filter_map(|(id, record)| {
+                (record.flags & ALIVE != 0 && eligible(id) && matcher.matches_all(index.name(id)))
+                    .then_some(id)
             })
             .take_any(limit)
             .collect();
@@ -2016,29 +2641,29 @@ pub fn search_filtered_with_scope(
         return results;
     }
 
-    // Keep filename masks so path fallback never searches a name twice.
-    let mut masks = vec![0u8; index.records.len()];
+    // Fast path for bounded path-enabled queries: probe direct filename hits first.
     let probe_len = index.records.len().min(50_000);
     let mut direct_results = Vec::with_capacity(limit.min(500));
     for entry_id in 0..probe_len {
-        masks[entry_id] = match_mask(entry_id);
-        if index.is_alive(entry_id) && masks[entry_id] == required && eligible(entry_id) {
+        let record = index.records[entry_id];
+        if record.flags & ALIVE != 0 && eligible(entry_id) && matcher.matches_all(index.name(entry_id)) {
             direct_results.push(entry_id);
             if direct_results.len() == limit {
                 return direct_results;
             }
         }
     }
-    if direct_results.len() < limit {
+    if direct_results.len() < limit && probe_len < index.records.len() {
         let remaining = limit - direct_results.len();
-        let mut parallel_results: Vec<usize> = masks[probe_len..]
-            .par_iter_mut()
+        let mut parallel_results: Vec<usize> = index.records[probe_len..]
+            .par_iter()
             .enumerate()
-            .filter_map(|(offset, mask)| {
+            .filter_map(|(offset, record)| {
                 let entry_id = probe_len + offset;
-                *mask = match_mask(entry_id);
-                (index.is_alive(entry_id) && *mask == required && eligible(entry_id))
-                    .then_some(entry_id)
+                (record.flags & ALIVE != 0
+                    && eligible(entry_id)
+                    && matcher.matches_all(index.name(entry_id)))
+                .then_some(entry_id)
             })
             .take_any(remaining)
             .collect();
@@ -2049,23 +2674,45 @@ pub fn search_filtered_with_scope(
         return direct_results;
     }
 
-    if !include_paths {
-        direct_results.sort_unstable();
-        return direct_results;
-    }
-
-    // Rare queries also inherit matches from ancestor folder names, preserving path search
-    // without storing every full path.
+    // Rare queries also inherit matches from ancestor folder names.
+    // Every direct filename hit is already in `direct_results`, so files with
+    // `inherited == 0` do not need their filename re-scanned.
+    direct_results.sort_unstable();
+    let dir_masks = propagate_directory_masks(index, &matcher);
     let mut results = Vec::with_capacity(limit.min(500));
+    let mut direct_idx = 0usize;
     for (entry_id, record) in index.records.iter().enumerate() {
-        let inherited = if record.parent == NO_PARENT {
-            0
+        let is_direct = if direct_idx < direct_results.len() && direct_results[direct_idx] == entry_id {
+            direct_idx += 1;
+            true
         } else {
-            masks[record.parent as usize]
+            false
         };
-        let mask = masks[entry_id] | inherited;
-        masks[entry_id] = mask;
-        if record.flags & ALIVE != 0 && mask == required && eligible(entry_id) {
+        if is_direct {
+            results.push(entry_id);
+            if results.len() == limit {
+                break;
+            }
+            continue;
+        }
+        if record.flags & ALIVE == 0 || !eligible(entry_id) {
+            continue;
+        }
+        let matched = if record.flags & DIRECTORY != 0 {
+            dir_masks[entry_id] == required
+        } else {
+            let inherited = if record.parent == NO_PARENT {
+                0
+            } else {
+                dir_masks[record.parent as usize]
+            };
+            inherited != 0
+                && (inherited == required
+                    || (inherited
+                        | matcher.mask_missing(index.name(entry_id), required & !inherited))
+                        == required)
+        };
+        if matched {
             results.push(entry_id);
             if results.len() == limit {
                 break;
@@ -2102,13 +2749,6 @@ fn write_u64(writer: &mut impl Write, value: u64) -> Result<(), String> {
     writer
         .write_all(&value.to_le_bytes())
         .map_err(|error| error.to_string())
-}
-fn read_u16(reader: &mut impl Read) -> Result<u16, String> {
-    let mut bytes = [0; 2];
-    reader
-        .read_exact(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    Ok(u16::from_le_bytes(bytes))
 }
 fn read_u32(reader: &mut impl Read) -> Result<u32, String> {
     let mut bytes = [0; 4];
@@ -3040,5 +3680,129 @@ mod name_snapshot_tests {
         let loaded = NameStore::from(bytes);
         assert_eq!(loaded.slice(one, 3), b"one");
         assert_eq!(loaded.slice(next, 3), b"end");
+    }
+}
+
+#[cfg(test)]
+mod optimization_parity_tests {
+    use super::*;
+
+    #[test]
+    fn classify_and_previewable_match_all_extensions_and_boundaries() {
+        let cases = [
+            ("App.app", true, Category::Application),
+            ("APP.APP", true, Category::Application),
+            (".app", true, Category::Application),
+            ("plain_dir", true, Category::Folder),
+            ("App.app", false, Category::Other),
+            ("sheet.NUMBERS", false, Category::Document),
+            ("冷暖站.MD", false, Category::Document),
+            ("clip.ts", false, Category::Video),
+            ("clip.TS", false, Category::Video),
+            ("lib.rs", false, Category::Code),
+            ("notebook.ipynb", false, Category::Code),
+            ("pic.WebP", false, Category::Image),
+            ("song.FLAC", false, Category::Audio),
+            ("installer.DMG", false, Category::Application),
+            ("bundle.tar", false, Category::Archive),
+            ("file.abcdefgh", false, Category::Other),
+            ("file.", false, Category::Other),
+            ("noext", false, Category::Other),
+            (".md", false, Category::Document),
+        ];
+        for (name, is_dir, expected) in cases {
+            assert_eq!(classify(name, is_dir), expected, "name={name} is_dir={is_dir}");
+        }
+        assert!(previewable_image("a.PNG"));
+        assert!(previewable_image("a.jpeg"));
+        assert!(previewable_image("a.webp"));
+        assert!(previewable_image("a.gif"));
+        assert!(!previewable_image("a.svg"));
+        assert!(!previewable_image("noext"));
+        assert!(!previewable_image("a."));
+    }
+
+    #[test]
+    fn token_matcher_covers_single_few_many_overlapping_and_cjk() {
+        // Overlapping tokens ("ab" and "bc") must both match "abc"
+        let flat = [
+            ("/", true),
+            ("/dir_alpha", true),
+            ("/dir_alpha/abc.txt", false),
+            ("/dir_alpha/冷暖站_a_b_c_d_e_f.md", false),
+            ("/dir_alpha/sub_beta", true),
+            ("/dir_alpha/sub_beta/only_child.rs", false),
+        ]
+        .map(|(path, is_dir)| FlatEntry {
+            path: path.into(),
+            is_dir,
+            modified: 1000,
+        })
+        .to_vec();
+        let index = CompactIndex::from_flat(vec!["/".into()], flat).unwrap();
+        assert_eq!(search_filtered_with_scope(&index, "ab bc", 10, Category::All, false).len(), 1);
+        assert_eq!(search_filtered_with_scope(&index, "AB BC", 10, Category::All, true).len(), 1);
+        // 6 tokens -> exercises AhoCorasick path
+        assert_eq!(
+            search_filtered_with_scope(&index, "冷暖站 a b c d e", 10, Category::All, false).len(),
+            1
+        );
+        assert_eq!(
+            search_filtered_with_scope(&index, "dir_alpha sub_beta only_child rs", 10, Category::All, true).len(),
+            1
+        );
+        // Single non-alpha byte "."
+        assert_eq!(search_filtered_with_scope(&index, ".", 10, Category::All, false).len(), 3);
+        // Bare "/" path query must match nothing (preserving original behavior)
+        assert!(
+            search_with_date_range(
+                &index,
+                "/",
+                10,
+                Category::All,
+                SortOrder::Relevance,
+                false,
+                None,
+                None,
+                None,
+                false,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn extend_personal_mask_incremental_matches_fresh_mask() {
+        let mut flat = [
+            ("/", true),
+            ("/Users", true),
+            ("/Users/u", true),
+            ("/Users/u/Apps", true),
+            ("/Users/u/Apps/Demo.app", true),
+            ("/Users/u/Apps/Demo.app/Contents", true),
+            ("/Users/u/Apps/Demo.app/Contents/bin", false),
+            ("/Users/u/Documents", true),
+            ("/Users/u/Documents/keep.md", false),
+            ("/Users/u/Documents/.hidden", true),
+            ("/Users/u/Documents/.hidden/secret.md", false),
+        ]
+        .map(|(path, is_dir)| FlatEntry {
+            path: path.into(),
+            is_dir,
+            modified: 100,
+        })
+        .to_vec();
+        let tail = flat.split_off(6);
+        let mut index = CompactIndex::from_flat(vec!["/".into()], flat).unwrap();
+        let roots = vec![
+            PathBuf::from("/Users/u/Apps"),
+            PathBuf::from("/Users/u/Documents"),
+        ];
+        let exclusions = default_personal_exclusions();
+        let mut inc = index.personal_mask_with_exclusions(&roots, &exclusions);
+        index.append_flat(tail).unwrap();
+        index.extend_personal_mask(&mut inc, &roots, &exclusions);
+        let fresh = index.personal_mask_with_exclusions(&roots, &exclusions);
+        assert_eq!(inc, fresh);
     }
 }
