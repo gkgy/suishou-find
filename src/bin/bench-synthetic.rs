@@ -618,27 +618,35 @@ fn main() {
             "--generate" => {
                 mode = Some("generate");
                 i += 1;
-                dir = args.get(i).cloned();
+                dir = Some(args.get(i).expect("missing value for --generate").clone());
             }
             "--run" => {
                 mode = Some("run");
                 i += 1;
-                dir = args.get(i).cloned();
+                dir = Some(args.get(i).expect("missing value for --run").clone());
             }
             "--entries" => {
                 i += 1;
-                entries = args[i].parse().expect("valid --entries");
+                entries = args
+                    .get(i)
+                    .expect("missing value for --entries")
+                    .parse()
+                    .expect("valid --entries");
             }
             "--rounds" => {
                 i += 1;
-                rounds = args[i].parse().expect("valid --rounds");
+                rounds = args
+                    .get(i)
+                    .expect("missing value for --rounds")
+                    .parse()
+                    .expect("valid --rounds");
             }
             "--timings" => {
                 timings = true;
             }
             "--only" => {
                 i += 1;
-                only = args.get(i).cloned();
+                only = Some(args.get(i).expect("missing value for --only").clone());
             }
             other => panic!("unknown arg: {other}"),
         }

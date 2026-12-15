@@ -717,7 +717,6 @@ pub fn search_sorted_with_scope(
         None,
         None,
         false,
-        false,
     );
     sort_hits(index, query, limit, category, order, results)
 }
@@ -924,7 +923,6 @@ fn matching_hits(
             since,
             until,
             raster,
-            false,
         );
         return (name_query, hits);
     };
@@ -1058,9 +1056,8 @@ fn sort_hits(
     if order == SortOrder::Relevance || order == SortOrder::Name {
         let query_bytes: Vec<u8> = if order == SortOrder::Relevance {
             query
-                .bytes()
-                .filter(|b| !b.is_ascii_whitespace())
-                .map(|b| b.to_ascii_lowercase())
+                .split_whitespace()
+                .flat_map(|t| t.bytes().map(|b| b.to_ascii_lowercase()))
                 .collect()
         } else {
             Vec::new()
@@ -1235,9 +1232,8 @@ impl SearchSession {
         } else {
             let query: Vec<u8> = if order == SortOrder::Relevance {
                 name_query
-                    .bytes()
-                    .filter(|b| !b.is_ascii_whitespace())
-                    .map(|b| b.to_ascii_lowercase())
+                    .split_whitespace()
+                    .flat_map(|t| t.bytes().map(|b| b.to_ascii_lowercase()))
                     .collect()
             } else {
                 Vec::new()
@@ -2517,7 +2513,6 @@ fn collect_matching_ids(
     since: Option<i64>,
     until: Option<i64>,
     raster: bool,
-    _need_sorted: bool,
 ) -> Vec<usize> {
     let Some(matcher) = TokenMatcher::new(query) else {
         return Vec::new();
@@ -2615,7 +2610,6 @@ pub fn search_filtered_with_scope(
             None,
             None,
             false,
-            true,
         );
     }
     let Some(matcher) = TokenMatcher::new(query) else {
@@ -3804,5 +3798,49 @@ mod optimization_parity_tests {
         index.extend_personal_mask(&mut inc, &roots, &exclusions);
         let fresh = index.personal_mask_with_exclusions(&roots, &exclusions);
         assert_eq!(inc, fresh);
+    }
+
+    #[test]
+    fn fullwidth_space_preserves_relevance_ranking_in_sort_hits_and_session() {
+        let flat = [
+            ("/", true),
+            ("/Applications", true),
+            ("/Applications/000_work_buddy.txt", false),
+            ("/Applications/WorkBuddy.app", true),
+        ]
+        .map(|(path, is_dir)| FlatEntry {
+            path: path.into(),
+            is_dir,
+            modified: 1000,
+        })
+        .to_vec();
+        let index = CompactIndex::from_flat(vec!["/".into()], flat).unwrap();
+        let query = "work\u{3000}buddy";
+
+        let via_sort_hits = search_sorted_with_scope(
+            &index,
+            query,
+            10,
+            Category::All,
+            SortOrder::Relevance,
+            false,
+        );
+        assert_eq!(via_sort_hits.len(), 2);
+        assert_eq!(index.name(via_sort_hits[0]), "WorkBuddy.app");
+        assert_eq!(index.name(via_sort_hits[1]), "000_work_buddy.txt");
+
+        let mut session = SearchSession::new(
+            &index,
+            query,
+            Category::All,
+            SortOrder::Relevance,
+            false,
+            None,
+            None,
+            None,
+            false,
+        );
+        let via_session = session.page(0, 10);
+        assert_eq!(via_session, via_sort_hits);
     }
 }
