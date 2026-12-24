@@ -1,10 +1,17 @@
 # 更新记录
 
+## Unreleased（基于 v0.5.10 审计修复）
+
+- **P0 · `load_compact` 边界与 UTF-8 校验加固**：在预分配前严格按文件剩余长度校验 `root_count`、`length`、`count`、`names_len`；对每条记录的 `[name_start..name_start + name_len]` 使用 `checked_add` 并校验 UTF-8 字符边界；校验非根节点的 `parent` 索引合法且具备 `DIRECTORY` 标志；新增 3 项针对性单元测试。
+- **P1 · 新增最小 Linux CI**：添加 `.github/workflows/linux-ci.yml`，在 `ubuntu-latest` 上安装 `pkg-config`、`libsqlite3-dev`、`libx11-dev`、`libwayland-dev`、`libxkbcommon-dev`，于 `push`（`main`）与 `pull_request` 运行 `cargo test --locked --lib`、`cargo test --locked --bin miao-find` 与 `cargo check --locked --bins`。
+- **P4 · 统一文档与许可基线**：同步 `README.md`、`README.en.md`、`CHANGELOG.md` 的版本说明、测试数口径、默认个人范围（`~` / `/Applications` / 本地外接盘）与 11 项默认排除规则（补齐 `Caches` / `app-content`）、英文版 `0.5.10` 章节、`/releases/latest` 链接及 `MITNC-1.0` 许可证说明；在离线幻灯片 `docs/intro.html` 顶部增加 `v0.5.3` 历史快照滞后提示。
+- **最新验证**：`cargo test --locked` 共 **120 / 120** 通过（`32` lib + `52` bin `miao-find` + `36` `bench-search`；主套件 `--lib --bin miao-find` 为 **84 / 84**）。
+
 ## 0.5.10 · 2026-12-16
 
 - **检索引擎大幅提速与低功耗重构**：消除并行搜索锁竞争、内联热路径匹配器与文件分类逻辑，并加速分页会话与索引加载。100 万仿 macOS 全盘合成条目实测综合全套查询中位耗时从 `717.0 ms` 降至 `264.6 ms`（**2.71× 提速**），高频路径 + 图片 + 最近 7 天过滤从 `9.11 ms` 降至 `1.03 ms`（**8.83× 提速**），高频单字检索提速 **5.81×**，CPU User 耗时降耗 **4.96×**，峰值内存（Peak RSS）保持 `95.1 MB`；全程零新增依赖、零新增 `unsafe`。
 - **修复全角空格 / Unicode 空白相关性排序**：统一归一化查询与相关性打分中的 Unicode 空白字符，避免中英文混输排序偏差。
-- **新增可复现基准工具与 README 升级**：内置 `bench-synthetic` 确定性 100 万条目合成基准（不触碰本机隐私目录），114 项测试全部通过。
+- **新增可复现基准工具与 README 升级**：内置 `bench-synthetic` 确定性 100 万条目合成基准（不触碰本机隐私目录）；发布基线 `cargo test --locked` 共 114 项通过（`29` lib + `52` bin `miao-find` + `33` `bench-search`，其中 `bench-search` 会复用编译 `index.rs` 并附带 4 项基线测试；主套件 `--lib --bin miao-find` 为 81 项）。
 
 ## 0.5.9 · 2026-12-03
 

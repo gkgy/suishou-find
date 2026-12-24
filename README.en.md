@@ -6,7 +6,21 @@
 
 Remember a word in a file name or a project folder? Start there, narrow by type or modification date, then open the file, reveal it in Finder, or copy its full path.
 
-Created by **随性人啊** · [Bilibili](https://space.bilibili.com/8580292) · [Releases](https://github.com/gkgy/suishou-find/releases) · [Product slides in Chinese](docs/intro.html)
+Created by **随性人啊** · [Bilibili](https://space.bilibili.com/8580292) · [Releases](https://github.com/gkgy/suishou-find/releases/latest) · [Product slides in Chinese (v0.5.3 snapshot)](docs/intro.html)
+
+## 0.5.10: Search engine speedup & Unicode whitespace fix
+
+- **Major engine speedup and lower CPU usage:** removed parallel search lock contention, inlined hot-path matchers and file classification, and sped up paging sessions and index loading with zero new dependencies and zero new `unsafe`. On a deterministic 1M synthetic macOS-like snapshot, full-suite median latency improved from `717.0 ms` to **`264.6 ms` (2.71×)**, `/output` + Images + Past 7 Days dropped from `9.11 ms` to **`1.03 ms` (8.83×)**, single-character query `a` sped up **5.81×**, CPU user time dropped **4.96×**, and Peak RSS stayed at **`95.1 MB`**.
+- **Unicode whitespace ranking fix:** normalized Unicode whitespace (such as full-width spaces) consistently in relevance ranking and paging sessions.
+- **Reproducible synthetic benchmark & hardening:** added the deterministic `bench-synthetic` binary (touches no private directories) and hardened `load_compact` header bounds, `checked_add` offsets, UTF-8 char boundaries, and parent-directory validation. Latest `cargo test --locked` passes **120 / 120** (`32` lib + `52` bin `miao-find` + `36` `bench-search`, where `bench-search` recompiles `index.rs` plus `4` baseline tests; `84 / 84` for `--lib --bin miao-find`).
+
+```bash
+# 1. Generate a 1M synthetic macOS-like index snapshot
+cargo run --locked --release --bin bench-synthetic -- --generate /tmp/suishou-bench --entries 1000000
+
+# 2. Run the full query/path/filter/paging benchmark
+cargo run --locked --release --bin bench-synthetic -- --run /tmp/suishou-bench --rounds 1 --timings
+```
 
 ## 0.5.9: File Contents & Ask AI polish
 
@@ -46,7 +60,7 @@ Relevance favors exact names, then prefixes, then other substring matches. In th
 
 ## First run
 
-1. Download a macOS build from [Releases](https://github.com/gkgy/suishou-find/releases), or build the current source.
+1. Download a macOS build from [Releases](https://github.com/gkgy/suishou-find/releases/latest), or build the current source.
 2. Extract and move **随手找.app** to Applications. Its English display name is **Everywhere**; the bundle filename is retained for compatibility.
 3. Open **Index → Choose Locations…** and select a frequently used folder.
 4. Wait for the initial scan, enter a keyword, and narrow the results if needed.
@@ -66,7 +80,7 @@ Builds target Apple Silicon / arm64. The declared minimum is macOS 13; local acc
 
 Results depend on what has been indexed. An empty query with no filter does not list the entire index. File Names searches names and paths. Asset Hub provides content search and AI answers. Path matching works with individual name components; a literal cross-separator string such as `foo/bar` is not guaranteed to match. Use separate folder keywords such as `/foo /bar`.
 
-Explicitly selected search locations can override exclusion rules. Default exclusions cover hidden folders, app bundles, Library, and common dependency/build folders such as `node_modules`, `target`, `venv`, `__pycache__`, `dist`, and `build`. Edit them under **My Search Locations → Advanced: Exclusions**.
+The default view searches **All Locations**. Since 0.5.8, the default **My Search Locations** scope covers your home directory (`~`), `/Applications`, and locally attached external drives (`/Volumes/*` on macOS). Explicitly selected search locations can override exclusion rules. Default exclusions cover all 11 entries: `.*`, `*.app`, `Library`, `Caches`, `node_modules`, `target`, `venv`, `__pycache__`, `dist`, `build`, and `app-content`. Edit them under **My Search Locations → Advanced: Exclusions**.
 
 ## Performance and validation
 
@@ -114,4 +128,4 @@ Indexes contain file names and folder structure. Access depends on macOS permiss
 
 Everywhere is a small local tool by **随性人啊**, built to reduce time spent digging through folders. Visit [Bilibili](https://space.bilibili.com/8580292) or submit feedback through [Issues](https://github.com/gkgy/suishou-find/issues). Include your OS version, reproduction steps, and expected behavior; omit private paths and index contents.
 
-[MIT License](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (SPDX: `LicenseRef-MITNC-1.0`).
