@@ -3438,21 +3438,26 @@ mod tests {
     }
     #[test]
     fn removes_nested_roots() {
+        let dir = temp_dir();
+        let parent = dir.join("parent");
+        let child = parent.join("nested").join("Documents");
+        let sibling = dir.join("sibling");
+        let missing = dir.join("missing");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
         let roots = super::normalize_roots(vec![
-            "/Users".into(),
-            "/Users/demo/Documents".into(),
-            "/tmp".into(),
+            parent.clone(),
+            child.clone(),
+            sibling.clone(),
+            missing.clone(),
         ]);
-        assert!(
-            roots
-                .iter()
-                .any(|root| root == std::path::Path::new("/Users"))
-        );
-        assert!(
-            !roots
-                .iter()
-                .any(|root| root == std::path::Path::new("/Users/demo/Documents"))
-        );
+        assert!(roots.iter().any(|root| root == &parent));
+        assert!(roots.iter().any(|root| root == &sibling));
+        assert!(!roots.iter().any(|root| root == &child));
+        assert!(!roots.iter().any(|root| root == &missing));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
