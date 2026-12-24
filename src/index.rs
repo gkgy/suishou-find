@@ -175,7 +175,8 @@ impl CompactIndex {
         let record = self.records[index];
         let start = record.name_start as usize;
         let end = start + record.name_len as usize;
-        // All inserted names are validated UTF-8.
+        // All inserted names are validated UTF-8, and load_compact verifies
+        // record bounds (with checked_add) plus UTF-8 char boundaries.
         unsafe { std::str::from_utf8_unchecked(&self.names[start..end]) }
     }
     pub fn path(&self, mut index: usize) -> String {
@@ -1565,10 +1566,12 @@ pub fn load_compact_with_dates(path: &Path, dates: &Path) -> Result<CompactIndex
 }
 
 pub fn load_compact(path: &Path) -> Result<CompactIndex, String> {
-    let mut reader = BufReader::with_capacity(
-        1024 * 1024,
-        File::open(path).map_err(|error| error.to_string())?,
-    );
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let file_len = file.metadata().map_err(|error| error.to_string())?.len();
+    if file_len < MAGIC.len() as u64 {
+        return Err("索引文件不完整，需要重新建立索引".to_owned());
+    }
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut magic = [0u8; 8];
     reader
         .read_exact(&mut magic)
@@ -1576,26 +1579,84 @@ pub fn load_compact(path: &Path) -> Result<CompactIndex, String> {
     if &magic != MAGIC {
         return Err("索引格式无法识别，需要重新建立索引".to_owned());
     }
-    let root_count = read_u32(&mut reader)? as usize;
+    let mut pos = MAGIC.len() as u64;
+    let root_count_u32 = read_u32(&mut reader)?;
+    pos = pos
+        .checked_add(4)
+        .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+    let remaining_after_root_count = file_len
+        .checked_sub(pos)
+        .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+    // Each root entry has at least a 4-byte length prefix, followed by u64 count + u64 names_len.
+    let min_roots_and_header = u64::from(root_count_u32)
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(16))
+        .ok_or_else(|| "索引数据超过当前版本支持范围".to_owned())?;
+    if min_roots_and_header > remaining_after_root_count {
+        return Err("索引文件不完整，需要重新建立索引".to_owned());
+    }
+    let root_count = usize::try_from(root_count_u32)
+        .map_err(|_| "索引数据超过当前版本支持范围".to_owned())?;
     let mut roots = Vec::with_capacity(root_count);
-    for _ in 0..root_count {
-        let length = read_u32(&mut reader)? as usize;
+    for i in 0..root_count {
+        let length_u32 = read_u32(&mut reader)?;
+        pos = pos
+            .checked_add(4)
+            .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+        let remaining_bytes = file_len
+            .checked_sub(pos)
+            .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+        let remaining_roots = (root_count - i - 1) as u64;
+        let needed_bytes = remaining_roots
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(16))
+            .and_then(|bytes| bytes.checked_add(u64::from(length_u32)))
+            .ok_or_else(|| "索引数据超过当前版本支持范围".to_owned())?;
+        if needed_bytes > remaining_bytes {
+            return Err("索引根目录数据不完整，需要重新建立索引".to_owned());
+        }
+        let length = usize::try_from(length_u32)
+            .map_err(|_| "索引数据超过当前版本支持范围".to_owned())?;
         let mut bytes = vec![0; length];
         reader
             .read_exact(&mut bytes)
             .map_err(|error| error.to_string())?;
+        pos = pos
+            .checked_add(u64::from(length_u32))
+            .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
         roots.push(PathBuf::from(
             String::from_utf8(bytes).map_err(|e| e.to_string())?,
         ));
     }
-    let count = read_u64(&mut reader)? as usize;
-    let names_len = read_u64(&mut reader)? as usize;
-    if count > u32::MAX as usize || names_len > u32::MAX as usize {
+    let count_u64 = read_u64(&mut reader)?;
+    let names_len_u64 = read_u64(&mut reader)?;
+    pos = pos
+        .checked_add(16)
+        .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+    if count_u64 > u32::MAX as u64 || names_len_u64 > u32::MAX as u64 {
         return Err("索引数据超过当前版本支持范围".to_owned());
     }
+    let remaining_bytes = file_len
+        .checked_sub(pos)
+        .ok_or_else(|| "索引文件不完整，需要重新建立索引".to_owned())?;
+    let records_bytes = count_u64
+        .checked_mul(12)
+        .ok_or_else(|| "索引数据超过当前版本支持范围".to_owned())?;
+    let payload_bytes = records_bytes
+        .checked_add(names_len_u64)
+        .ok_or_else(|| "索引数据超过当前版本支持范围".to_owned())?;
+    if payload_bytes > remaining_bytes {
+        return Err("索引文件不完整，需要重新建立索引".to_owned());
+    }
+    let count =
+        usize::try_from(count_u64).map_err(|_| "索引数据超过当前版本支持范围".to_owned())?;
+    let names_len =
+        usize::try_from(names_len_u64).map_err(|_| "索引数据超过当前版本支持范围".to_owned())?;
     // Leave modest headroom for incremental updates. The first filesystem
     // event should not force a reallocation of the full loaded tables.
-    let capacity = count + (count / 128).min(32_768);
+    let capacity = count
+        .checked_add((count / 128).min(32_768))
+        .ok_or_else(|| "索引数据超过当前版本支持范围".to_owned())?;
     let mut records = Vec::with_capacity(capacity);
     const RECORD_CHUNK: usize = 4096;
     let mut rec_buf = vec![0u8; RECORD_CHUNK * 12];
@@ -1617,13 +1678,13 @@ pub fn load_compact(path: &Path) -> Result<CompactIndex, String> {
         }
         remaining -= batch;
     }
-    let names_offset = reader.stream_position().map_err(|e| e.to_string())?;
-    let file_len = reader
-        .get_ref()
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .len();
-    if file_len < names_offset + names_len as u64 {
+    let names_offset = pos
+        .checked_add(records_bytes)
+        .ok_or_else(|| "索引名称表不完整".to_owned())?;
+    let names_end = names_offset
+        .checked_add(names_len_u64)
+        .ok_or_else(|| "索引名称表不完整".to_owned())?;
+    if file_len < names_end {
         return Err("索引名称表不完整".into());
     }
     let names = if names_len == 0 {
@@ -1638,23 +1699,32 @@ pub fn load_compact(path: &Path) -> Result<CompactIndex, String> {
                 .map(reader.get_ref())
         }
         .map_err(|error| error.to_string())?;
-        std::str::from_utf8(&mapped).map_err(|e| e.to_string())?;
         NameStore {
             base: Arc::new(BaseNames::Mapped(mapped)),
             tails: Vec::new(),
         }
     };
+    let names_str = std::str::from_utf8(&names.base).map_err(|e| e.to_string())?;
     let mut path_hashes = Vec::with_capacity(capacity);
     for (index, record) in records.iter().enumerate() {
         let start = record.name_start as usize;
-        let end = start + record.name_len as usize;
-        if end > names.len() || (record.parent != NO_PARENT && record.parent as usize >= index) {
+        let end = start
+            .checked_add(record.name_len as usize)
+            .ok_or_else(|| "索引记录损坏，需要重新建立索引".to_owned())?;
+        if end > names_len
+            || !names_str.is_char_boundary(start)
+            || !names_str.is_char_boundary(end)
+            || (record.parent != NO_PARENT && record.parent as usize >= index)
+        {
             return Err("索引记录损坏，需要重新建立索引".to_owned());
         }
         let hash = if record.parent == NO_PARENT {
             hash_bytes(&names[start..end])
         } else {
             let parent = records[record.parent as usize];
+            if parent.flags & DIRECTORY == 0 {
+                return Err("索引记录损坏，需要重新建立索引".to_owned());
+            }
             let parent_end = parent.name_start as usize + parent.name_len as usize;
             let has_separator = parent.parent == NO_PARENT
                 && parent.name_len > 0
@@ -3674,6 +3744,189 @@ mod name_snapshot_tests {
         let loaded = NameStore::from(bytes);
         assert_eq!(loaded.slice(one, 3), b"one");
         assert_eq!(loaded.slice(next, 3), b"end");
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "suishou-compact-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn write_raw_compact(
+        path: &std::path::Path,
+        roots: &[&[u8]],
+        records: &[(u32, u32, u16, u8)],
+        names: &[u8],
+    ) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(super::MAGIC);
+        buf.extend_from_slice(&(roots.len() as u32).to_le_bytes());
+        for root in roots {
+            buf.extend_from_slice(&(root.len() as u32).to_le_bytes());
+            buf.extend_from_slice(root);
+        }
+        buf.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(names.len() as u64).to_le_bytes());
+        for &(parent, name_start, name_len, flags) in records {
+            buf.extend_from_slice(&parent.to_le_bytes());
+            buf.extend_from_slice(&name_start.to_le_bytes());
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            buf.extend_from_slice(&[flags, 0]);
+        }
+        buf.extend_from_slice(names);
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn load_compact_rejects_oversized_or_truncated_headers() {
+        use super::{ALIVE, DIRECTORY, MAGIC, NO_PARENT, load_compact};
+        let dir = temp_dir();
+        let file = dir.join("bad-header.bin");
+
+        // Empty / truncated magic
+        std::fs::write(&file, b"MIAO").unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Huge root_count before Vec::with_capacity
+        let mut huge_roots = Vec::new();
+        huge_roots.extend_from_slice(MAGIC);
+        huge_roots.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&file, huge_roots).unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Huge root length before vec![0; length]
+        let mut huge_root_len = Vec::new();
+        huge_root_len.extend_from_slice(MAGIC);
+        huge_root_len.extend_from_slice(&1u32.to_le_bytes());
+        huge_root_len.extend_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&file, huge_root_len).unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Huge record count before Vec::with_capacity(capacity)
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(MAGIC);
+        huge_count.extend_from_slice(&0u32.to_le_bytes());
+        huge_count.extend_from_slice(&(u32::MAX as u64).to_le_bytes());
+        huge_count.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&file, huge_count).unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Huge names_len exceeding remaining bytes
+        let mut huge_names = Vec::new();
+        huge_names.extend_from_slice(MAGIC);
+        huge_names.extend_from_slice(&0u32.to_le_bytes());
+        huge_names.extend_from_slice(&0u64.to_le_bytes());
+        huge_names.extend_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&file, huge_names).unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Truncated names table
+        let mut truncated_names = Vec::new();
+        truncated_names.extend_from_slice(MAGIC);
+        truncated_names.extend_from_slice(&0u32.to_le_bytes());
+        truncated_names.extend_from_slice(&0u64.to_le_bytes());
+        truncated_names.extend_from_slice(&16u64.to_le_bytes());
+        truncated_names.extend_from_slice(b"abc");
+        std::fs::write(&file, truncated_names).unwrap();
+        assert!(load_compact(&file).is_err());
+
+        // Valid root/record header, but name_start + name_len overflows u32
+        write_raw_compact(
+            &file,
+            &[b"/tmp"],
+            &[(NO_PARENT, u32::MAX, 10, ALIVE | DIRECTORY)],
+            b"abc",
+        );
+        assert!(load_compact(&file).is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_compact_rejects_mid_codepoint_utf8_record_slice() {
+        use super::{ALIVE, DIRECTORY, NO_PARENT, load_compact};
+        let dir = temp_dir();
+        let file = dir.join("bad-utf8-slice.bin");
+        let names = "中文".as_bytes(); // 6 bytes: two 3-byte UTF-8 characters
+
+        // Starts in the middle of the first character
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[(NO_PARENT, 1, 2, ALIVE | DIRECTORY)],
+            names,
+        );
+        assert!(load_compact(&file).is_err());
+
+        // Ends in the middle of the first character
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[(NO_PARENT, 0, 2, ALIVE | DIRECTORY)],
+            names,
+        );
+        assert!(load_compact(&file).is_err());
+
+        // Valid full UTF-8 boundary succeeds
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[(NO_PARENT, 0, names.len() as u16, ALIVE | DIRECTORY)],
+            names,
+        );
+        let index = load_compact(&file).unwrap();
+        assert_eq!(index.name(0), "中文");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_compact_rejects_invalid_or_non_directory_parent() {
+        use super::{ALIVE, DIRECTORY, NO_PARENT, load_compact};
+        let dir = temp_dir();
+        let file = dir.join("bad-parent.bin");
+
+        // Self-referencing parent
+        write_raw_compact(&file, &[b"/"], &[(0, 0, 1, ALIVE | DIRECTORY)], b"/");
+        assert!(load_compact(&file).is_err());
+
+        // Forward / out-of-range parent
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[
+                (1, 0, 1, ALIVE | DIRECTORY),
+                (NO_PARENT, 0, 1, ALIVE | DIRECTORY),
+            ],
+            b"/",
+        );
+        assert!(load_compact(&file).is_err());
+
+        // Non-directory parent (missing DIRECTORY flag)
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[(NO_PARENT, 0, 1, ALIVE), (0, 1, 1, ALIVE)],
+            b"/a",
+        );
+        assert!(load_compact(&file).is_err());
+
+        // Valid directory parent succeeds
+        write_raw_compact(
+            &file,
+            &[b"/"],
+            &[(NO_PARENT, 0, 1, ALIVE | DIRECTORY), (0, 1, 1, ALIVE)],
+            b"/a",
+        );
+        let index = load_compact(&file).unwrap();
+        assert_eq!(index.path(1), "/a");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
